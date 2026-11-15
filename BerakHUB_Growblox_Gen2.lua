@@ -85,20 +85,86 @@ local LocalPlayer = Players.LocalPlayer
 local PlayerGui = need(LocalPlayer, "PlayerGui")
 step("modul game")
 
-local Shared = need(ReplicatedStorage, "Shared")
-local WorldRemotes = ReplicatedStorage:WaitForChild("WorldRemotes", 3) -- opsional (game lama)
-local SetTileRemote = WorldRemotes and WorldRemotes:FindFirstChild("SetTile")      -- game lama
-local TakeDropRemote = WorldRemotes and WorldRemotes:FindFirstChild("TakeDrop")    -- game lama
-
-step("modul ItemDB")
-local ItemDB = require(need(Shared, "ItemDB"))
-step("modul Inventory")
-local InventoryModule = require(need(Shared, "Inventory"))
-local NetOk, Net = false, nil
-do
-	local netMod = Shared:FindFirstChild("Net")
-	if netMod then NetOk, Net = pcall(require, netMod) end
+-- Nama folder/modul game sekarang diacak, jadi modul dicari lewat BENTUK isinya (bukan namanya)
+local WorldRemotes = nil -- game lama saja
+for _, ch in ipairs(ReplicatedStorage:GetChildren()) do
+	if ch.Name == "WorldRemotes" then WorldRemotes = ch end
 end
+local SetTileRemote = WorldRemotes and WorldRemotes:FindFirstChild("SetTile")
+local TakeDropRemote = WorldRemotes and WorldRemotes:FindFirstChild("TakeDrop")
+
+local function looksItemDB(t)
+	local n = 0
+	for k, v in pairs(t) do
+		if type(k) == "number" and type(v) == "table" and type(rawget(v, "name")) == "string" then
+			n += 1
+			if n >= 10 then return true end
+		end
+	end
+	return false
+end
+local function looksInv(t)
+	return type(rawget(t, "count")) == "function" and type(rawget(t, "room")) == "function"
+		and type(rawget(t, "add")) == "function" and type(rawget(t, "remove")) == "function"
+end
+local function looksNet(t)
+	return type(rawget(t, "call")) == "function" and type(rawget(t, "on")) == "function"
+		and rawget(t, "tile") ~= nil
+end
+
+local ItemDB, InventoryModule, Net = nil, nil, nil
+local NetOk = false
+local ModNames = {}
+
+step("cari modul game")
+do
+	local function scan(list)
+		for _, m in ipairs(list) do
+			if ItemDB and InventoryModule and Net then return end
+			if typeof(m) == "Instance" and m:IsA("ModuleScript") then
+				ModNames[#ModNames + 1] = m.Name
+				local ok, res = pcall(require, m)
+				if ok and type(res) == "table" then
+					pcall(function()
+						if not ItemDB and looksItemDB(res) then ItemDB = res
+						elseif not InventoryModule and looksInv(res) then InventoryModule = res
+						elseif not Net and looksNet(res) then Net = res end
+					end)
+				end
+			end
+		end
+	end
+	-- 1) modul yang sudah dimuat game, di dalam ReplicatedStorage
+	local loaded = {}
+	if getloadedmodules then
+		local ok, l = pcall(getloadedmodules)
+		if ok and type(l) == "table" then loaded = l end
+	end
+	local inRS = {}
+	for _, m in ipairs(loaded) do
+		if typeof(m) == "Instance" and m:IsDescendantOf(ReplicatedStorage) then inRS[#inRS + 1] = m end
+	end
+	scan(inRS)
+	-- 2) semua ModuleScript di ReplicatedStorage
+	if not (ItemDB and InventoryModule) then scan(ReplicatedStorage:GetDescendants()) end
+	-- 3) modul lain yang sudah dimuat (selain milik Roblox sendiri)
+	if not (ItemDB and InventoryModule) then
+		local skip = { game:GetService("CoreGui"), game:GetService("CorePackages") }
+		local rest = {}
+		for _, m in ipairs(loaded) do
+			if typeof(m) == "Instance" then
+				local bad = false
+				for _, p in ipairs(skip) do if m:IsDescendantOf(p) then bad = true break end end
+				if not bad then rest[#rest + 1] = m end
+			end
+		end
+		scan(rest)
+	end
+end
+NetOk = Net ~= nil
+local ItemDBOk = ItemDB ~= nil
+if not ItemDB then ItemDB = {} end -- cadangan: nama item tampil "Item #id"
+step("modul game selesai")
 
 ---------------------------------------------------------------------
 -- PENGATURAN
@@ -251,8 +317,11 @@ local function findRefs()
 			end
 			if not Refs.Inv then
 				local ok, isInv = pcall(function()
-					return getmetatable(v) == InventoryModule and type(rawget(v, "slots")) == "table"
-						and rawget(v, "capacity") ~= nil
+					if type(rawget(v, "slots")) ~= "table" or rawget(v, "capacity") == nil then return false end
+					local mt = getmetatable(v)
+					if InventoryModule and mt == InventoryModule then return true end
+					return type(mt) == "table" and type(rawget(mt, "count")) == "function"
+						and type(rawget(mt, "room")) == "function"
 				end)
 				if ok and isInv then Refs.Inv = v end
 			end
@@ -275,7 +344,7 @@ local function findRefs()
 end
 
 local function refsText()
-	return "World " .. (Refs.World and "OK" or "TIDAK")
+	return "ItemDB " .. (ItemDBOk and "OK" or "TIDAK") .. " | World " .. (Refs.World and "OK" or "TIDAK")
 		.. " | Inv " .. (Refs.Inv and "OK" or "TIDAK")
 		.. " | Place " .. (Refs.SetTile and "OK" or "cadangan")
 		.. " | Pukul " .. (Refs.Punch and "OK" or "cadangan")
@@ -298,6 +367,7 @@ local function invCount(id)
 end
 
 local function isPlaceable(id)
+	if not ItemDBOk then return true end
 	local it = ItemDB[id]
 	if not it then return false end
 	if it.kind == "tool" or it.kind == "cloth" or it.kind == "clothes" or it.kind == "consumable" then return false end
