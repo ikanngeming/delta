@@ -16,14 +16,73 @@ local Session = { Conns = {} }
 G.__KzoyzBP = Session
 local function alive() return G.__KzoyzBP == Session end
 
+
+---------------------------------------------------------------------
+-- GUI AWAL (muncul duluan, menampilkan tahap & error kalau gagal)
+---------------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "KzoyzBP"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 999
+if syn and syn.protect_gui then pcall(syn.protect_gui, gui) end
+do
+	local cands = {}
+	if gethui then cands[#cands + 1] = function() return gethui() end end
+	cands[#cands + 1] = function() return game:GetService("CoreGui") end
+	cands[#cands + 1] = function() return game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui", 5) end
+	for _, f in ipairs(cands) do
+		local ok, parent = pcall(f)
+		if ok and parent then
+			local ok2 = pcall(function() gui.Parent = parent end)
+			if ok2 and gui.Parent then break end
+		end
+	end
+end
+
+local bootLabel = Instance.new("TextBox")
+bootLabel.Size = UDim2.fromOffset(380, 70)
+bootLabel.Position = UDim2.fromOffset(20, 60)
+bootLabel.BackgroundColor3 = Color3.fromRGB(22, 22, 30)
+bootLabel.TextColor3 = Color3.fromRGB(230, 230, 245)
+bootLabel.Font, bootLabel.TextSize = Enum.Font.Code, 12
+bootLabel.TextWrapped, bootLabel.MultiLine = true, true
+bootLabel.ClearTextOnFocus = false
+bootLabel.TextXAlignment, bootLabel.TextYAlignment = Enum.TextXAlignment.Left, Enum.TextYAlignment.Top
+bootLabel.Text = "BP memuat..."
+bootLabel.Parent = gui
+
+local stage = "awal"
+local function step(t)
+	stage = t
+	bootLabel.Text = "BP memuat: " .. t
+end
+
+local function need(parent, name)
+	local x = parent:WaitForChild(name, 8)
+	if not x then error("tidak ketemu: " .. name .. " (masuk ke world dulu, lalu jalankan lagi)") end
+	return x
+end
+
+Session.Cleanup = function()
+	Session.Dead = true
+	if Session.OnCleanup then pcall(Session.OnCleanup) end
+	for _, c in ipairs(Session.Conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() gui:Destroy() end)
+	if G.__KzoyzBP == Session then G.__KzoyzBP = nil end
+end
+
+local function main()
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local PlayerGui = need(LocalPlayer, "PlayerGui")
+step("modul game")
 
-local Shared = ReplicatedStorage:WaitForChild("Shared")
-local WorldRemotes = ReplicatedStorage:WaitForChild("WorldRemotes")
+local Shared = need(ReplicatedStorage, "Shared")
+local WorldRemotes = need(ReplicatedStorage, "WorldRemotes")
 local SetTileRemote = WorldRemotes:FindFirstChild("SetTile")      -- game lama
 local TakeDropRemote = WorldRemotes:FindFirstChild("TakeDrop")    -- game lama
 
@@ -685,15 +744,7 @@ end
 ---------------------------------------------------------------------
 -- UI
 ---------------------------------------------------------------------
-local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
-local gui = Instance.new("ScreenGui")
-gui.Name = "KzoyzBP"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.DisplayOrder = 999
-if syn and syn.protect_gui then pcall(syn.protect_gui, gui) end
-gui.Parent = guiParent
+step("membuat UI")
 
 local C_BG, C_BTN = Color3.fromRGB(22, 22, 30), Color3.fromRGB(50, 50, 78)
 local C_ON, C_OFF, C_ME = Color3.fromRGB(46, 160, 90), Color3.fromRGB(48, 48, 60), Color3.fromRGB(60, 110, 220)
@@ -1047,14 +1098,11 @@ barBtn("X", -28, function()
 	if G.__KzoyzBP == Session and Session.Cleanup then Session.Cleanup() end
 end)
 
-Session.Cleanup = function()
-	S.Running = false
-	for _, c in ipairs(Session.Conns) do pcall(function() c:Disconnect() end) end
-	if gui then pcall(function() gui:Destroy() end) end
-	if G.__KzoyzBP == Session then G.__KzoyzBP = nil end
-end
+Session.OnCleanup = function() S.Running = false end
+bootLabel.Visible = false
 
 -- hubungkan ke game, lalu pantau inventori
+step("cari data game")
 task.spawn(function()
 	local ok, err = findRefs()
 	if not ok then S.LastAction = tostring(err or "World belum ketemu, tekan Hubungkan ulang") end
@@ -1077,3 +1125,14 @@ task.spawn(function()
 		end)
 	end
 end)
+
+end
+
+local okMain, errMain = xpcall(main, function(e) return debug.traceback(tostring(e), 2) end)
+if not okMain then
+	bootLabel.Visible = true
+	bootLabel.Size = UDim2.fromOffset(460, 220)
+	bootLabel.TextColor3 = Color3.fromRGB(255, 130, 130)
+	bootLabel.Text = "BP ERROR di tahap: " .. stage .. "\n" .. tostring(errMain)
+	warn("[BP] ERROR di tahap " .. stage .. ": " .. tostring(errMain))
+end
