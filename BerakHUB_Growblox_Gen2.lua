@@ -59,9 +59,13 @@ local function step(t)
 	bootLabel.Text = "BP memuat: " .. t
 end
 
-local function need(parent, name)
-	local x = parent:WaitForChild(name, 8)
-	if not x then error("tidak ketemu: " .. name .. " (masuk ke world dulu, lalu jalankan lagi)") end
+local function need(parent, name, sec)
+	local x = parent:WaitForChild(name, sec or 10)
+	if not x then
+		local names = {}
+		for _, c in ipairs(parent:GetChildren()) do names[#names + 1] = c.Name end
+		error("tidak ketemu: " .. name .. " di " .. parent.Name .. "\nIsi " .. parent.Name .. ": " .. table.concat(names, ", "))
+	end
 	return x
 end
 
@@ -82,13 +86,19 @@ local PlayerGui = need(LocalPlayer, "PlayerGui")
 step("modul game")
 
 local Shared = need(ReplicatedStorage, "Shared")
-local WorldRemotes = need(ReplicatedStorage, "WorldRemotes")
-local SetTileRemote = WorldRemotes:FindFirstChild("SetTile")      -- game lama
-local TakeDropRemote = WorldRemotes:FindFirstChild("TakeDrop")    -- game lama
+local WorldRemotes = ReplicatedStorage:WaitForChild("WorldRemotes", 3) -- opsional (game lama)
+local SetTileRemote = WorldRemotes and WorldRemotes:FindFirstChild("SetTile")      -- game lama
+local TakeDropRemote = WorldRemotes and WorldRemotes:FindFirstChild("TakeDrop")    -- game lama
 
-local ItemDB = require(Shared.ItemDB)
-local InventoryModule = require(Shared.Inventory)
-local NetOk, Net = pcall(require, Shared.Net)
+step("modul ItemDB")
+local ItemDB = require(need(Shared, "ItemDB"))
+step("modul Inventory")
+local InventoryModule = require(need(Shared, "Inventory"))
+local NetOk, Net = false, nil
+do
+	local netMod = Shared:FindFirstChild("Net")
+	if netMod then NetOk, Net = pcall(require, netMod) end
+end
 
 ---------------------------------------------------------------------
 -- PENGATURAN
