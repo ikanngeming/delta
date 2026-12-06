@@ -5614,6 +5614,8 @@ end
 
 local function findTreeRefs()
     Refs.Trees, Refs.TreeMode, Refs.TreeP, Refs.TreesWorld = nil, nil, nil, nil
+    Auto.treeScanWorld = Refs.World
+    Auto.nextTreeScan = os.clock() + 10
     -- 1) cara utama (game v1159+): ikuti fungsi World.tileChanged -> fungsi simpan pohon.
     --    Tetap jalan walau world belum punya pohon (tabel kosong).
     local okS, foundS = pcall(function() return Auto.findTreesStruct and Auto.findTreesStruct() end)
@@ -5653,11 +5655,17 @@ end
 local function ensureTreeRefs(force)
     local w = Refs.World
     if not w then return false end
-    local stale = Refs.Trees == nil or Refs.TreesWorld ~= w
-    if not stale and not force then return true end
+    local worldChanged = Auto.treeScanWorld ~= w or Refs.TreesWorld ~= w
+    if not worldChanged and Refs.Trees ~= nil and not force then
+        return true
+    end
     local now = os.clock()
-    if not stale and now < (Auto.nextTreeScan or 0) then return Refs.Trees ~= nil end
-    Auto.nextTreeScan = now + 5
+    -- Selalu beri jeda antar scan pada world yang sama supaya tidak memakan FPS
+    if Auto.treeScanWorld == w and now < (Auto.nextTreeScan or 0) then
+        return Refs.Trees ~= nil and Refs.TreesWorld == w
+    end
+    Auto.treeScanWorld = w
+    Auto.nextTreeScan = now + 10
     return findTreeRefs()
 end
 
@@ -5894,9 +5902,7 @@ end
 
 -- Kapan pohon ini siap panen (nil = bukan pohon)
 local function treeReadyAt(x, y, id)
-    if not Refs.World then return nil end
-    if not Refs.Trees or Refs.TreesWorld ~= Refs.World then ensureTreeRefs(false) end
-    if not Refs.Trees then return nil end
+    if not Refs.Trees or not Refs.World or Refs.TreesWorld ~= Refs.World then return nil end
     local it = ItemDB[id]
     if not (it and it.kind == "seed") then return nil end
     local t = Auto.treeEntry(x, y)
@@ -6286,6 +6292,7 @@ end
 local function farmerScan(px, py, maxN, filter)
     local w = Refs.World
     local W, H = w.w, w.h
+    ensureTreeRefs(false)
     local best = {}
     local now = os.clock()
     local st = workspace:GetServerTimeNow()
@@ -7176,6 +7183,7 @@ local function readyTreeCount(whole, only, skip)
     local w = Refs.World
     if not w then return 0 end
     ensureTreeRefs(false)
+    if not Refs.Trees or Refs.TreesWorld ~= w then return 0 end
     local st = workspace:GetServerTimeNow()
     local x0, x1, y0, y1 = 0, w.w - 1, 0, w.h - 1
     if not whole then
@@ -14248,34 +14256,36 @@ do (function()
 
     task.spawn(function()
         while alive() do
-            local name, door = Auto.parseDropTarget()
-            local tName, tDoor = Auto.parseTakeTarget()
-            local here = Guard.worldName()
-            local point
-            if Pabrik.DropX < 0 and not door and (name == "" or name == here) then
-                point = "belum diatur"
-            else
-                point = (name ~= "" and name or "world ini") .. (door and (" pintu " .. door) or "")
-                    .. (Pabrik.DropX >= 0 and (" (" .. Pabrik.DropX .. "," .. Pabrik.DropY .. ")") or " (titik kedatangan)")
-            end
-            local takePoint
-            if Pabrik.TakeX < 0 and not tDoor and (tName == "" or tName == here) then
-                takePoint = "world ini (drop sekitar)"
-            else
-                takePoint = (tName ~= "" and tName or "world ini") .. (tDoor and (" pintu " .. tDoor) or "")
-                    .. (Pabrik.TakeX >= 0 and (" (" .. Pabrik.TakeX .. "," .. Pabrik.TakeY .. ")") or " (titik kedatangan)")
-            end
-            local txt = table.concat({
-                "Drop   : " .. point,
-                "Ambil  : " .. (Pabrik.AutoTake and takePoint or "mati"),
-                "Dipakai: Pabrik & Auto Farm (otomatis matikan -> proses -> balik -> nyalakan lagi)",
-                ("Di-drop: Pabrik %d | Auto Farm %d"):format(Pabrik.Dropped, State.Dropped),
-                ("Diambil: Pabrik %d | Auto Farm %d"):format(Pabrik.AutoTaken or 0, State.AutoTaken or 0),
-                "Catatan: drop di titik drop tidak di-collect lagi",
-            }, "\n")
-            if UI.DropPointStatus and txt ~= UI.DropPointShown then
-                UI.DropPointShown = txt
-                pcall(function() UI.DropPointStatus:SetDesc(txt) end)
+            if UI.visible("Titik Drop") then
+                local name, door = Auto.parseDropTarget()
+                local tName, tDoor = Auto.parseTakeTarget()
+                local here = Guard.worldName()
+                local point
+                if Pabrik.DropX < 0 and not door and (name == "" or name == here) then
+                    point = "belum diatur"
+                else
+                    point = (name ~= "" and name or "world ini") .. (door and (" pintu " .. door) or "")
+                        .. (Pabrik.DropX >= 0 and (" (" .. Pabrik.DropX .. "," .. Pabrik.DropY .. ")") or " (titik kedatangan)")
+                end
+                local takePoint
+                if Pabrik.TakeX < 0 and not tDoor and (tName == "" or tName == here) then
+                    takePoint = "world ini (drop sekitar)"
+                else
+                    takePoint = (tName ~= "" and tName or "world ini") .. (tDoor and (" pintu " .. tDoor) or "")
+                        .. (Pabrik.TakeX >= 0 and (" (" .. Pabrik.TakeX .. "," .. Pabrik.TakeY .. ")") or " (titik kedatangan)")
+                end
+                local txt = table.concat({
+                    "Drop   : " .. point,
+                    "Ambil  : " .. (Pabrik.AutoTake and takePoint or "mati"),
+                    "Dipakai: Pabrik & Auto Farm (otomatis matikan -> proses -> balik -> nyalakan lagi)",
+                    ("Di-drop: Pabrik %d | Auto Farm %d"):format(Pabrik.Dropped, State.Dropped),
+                    ("Diambil: Pabrik %d | Auto Farm %d"):format(Pabrik.AutoTaken or 0, State.AutoTaken or 0),
+                    "Catatan: drop di titik drop tidak di-collect lagi",
+                }, "\n")
+                if UI.DropPointStatus and txt ~= UI.DropPointShown then
+                    UI.DropPointShown = txt
+                    pcall(function() UI.DropPointStatus:SetDesc(txt) end)
+                end
             end
             task.wait(1)
         end
