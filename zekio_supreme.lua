@@ -476,6 +476,8 @@ local State = {
     AutoTaken = 0,                -- jumlah block yang diambil lewat Auto Ambil
     TakeError = nil,
     TakeOffUntil = 0,
+    FarmX = -1, FarmY = -1,       -- posisi wajib Auto Farm (-1 = bebas)
+    FarmWorld = "",
 }
 
 local Misc = {
@@ -3530,7 +3532,17 @@ local function validate()
     local doPlace = farmMode() ~= "Break saja"
     if not Refs.World then return "Data world belum ketemu. Tekan 'Hubungkan ke game'" end
     if next(farmOffsets()) == nil then return "Pilih tile dulu di Grid Tile" end
-    if not getPlayerTile() then return "Kamu belum masuk world" end
+    local px, py = getPlayerTile()
+    if not px then return "Kamu belum masuk world" end
+    if not State.Override and State.FarmX >= 0 then
+        local curWorld = tostring(rawget(Refs.World, "name") or "")
+        if State.FarmWorld ~= "" and string.upper(curWorld) ~= string.upper(State.FarmWorld) then
+            return ("Bukan di world Auto Farm (%s); tidak bisa mulai Auto Farm"):format(State.FarmWorld)
+        end
+        if px ~= State.FarmX or py ~= State.FarmY then
+            return ("Bukan di posisi Auto Farm (%d,%d); tekan 'Jalan ke posisi Auto Farm' dulu"):format(State.FarmX, State.FarmY)
+        end
+    end
     if doPlace and not farmBlock() then return "Pilih block dari inventori" end
     if farmMode() ~= "Place saja" and type(Refs.Punch) ~= "function" then
         return "Fungsi pukul game belum ditemukan; tekan Hubungkan ke game. Pembaca fungsi: "
@@ -7527,6 +7539,30 @@ local function restoreCollectAfterTrip()
     if UI.CollectAroundToggle then pcall(function() UI.CollectAroundToggle:Set(State.CollectAround) end) end
 end
 
+local function atTile(tx, ty)
+    local s = playerState()
+    if not s or s.dead then return false end
+    local cx, cy = startNode(s)
+    return cx == tx and cy == ty
+end
+
+-- Jalan balik ke titik (hx, hy) lalu pastikan karakter benar-benar sudah berhenti di titik tersebut
+local function walkBackTo(hx, hy, live, say)
+    if not hx or not hy then return false end
+    local cancel = function() return live and not live() end
+    if not atTile(hx, hy) then
+        if say then say(("Jalan balik ke posisi tujuan (%d,%d)"):format(hx, hy)) end
+        local ok = walkTo(hx, hy, 60, cancel)
+        if not ok and (not live or live()) then
+            ok = walkTo(hx, hy, 30, cancel)
+        end
+        releaseInput()
+        if not ok then return false end
+        task.wait(0.35)
+    end
+    return atTile(hx, hy)
+end
+
 -- Drop pakai fungsi drop game (item jatuh di depan karakter)
 local function dropItems(id, n, live)
     local world, inventory = Refs.World, Refs.Inv
@@ -7830,10 +7866,10 @@ local function pabrikTake(blockId)
     if Pabrik.DropActive then return end
     local s = playerState()
     local hx, hy
-    if s then
-        hx, hy = startNode(s)
-    elseif Pabrik.BreakX >= 0 then
+    if Pabrik.BreakX >= 0 then
         hx, hy = Pabrik.BreakX, Pabrik.BreakY
+    elseif s then
+        hx, hy = startNode(s)
     end
     local home = (Pabrik.Home ~= "" and Pabrik.Home) or Guard.worldName()
 
@@ -7883,11 +7919,7 @@ local function pabrikTake(blockId)
             end
             local backOk = true
             if hx and hy then
-                Pabrik.Status = ("Jalan balik ke titik awal pabrik (%d,%d)"):format(hx, hy)
-                backOk = walkTo(hx, hy, 60, function() return not live() end)
-                if not backOk and live() then
-                    backOk = walkTo(hx, hy, 30, function() return not live() end)
-                end
+                backOk = walkBackTo(hx, hy, live, function(t) Pabrik.Status = t end)
             end
 
             -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Pabrik & Auto Collect
@@ -7920,12 +7952,17 @@ local function pabrikTake(blockId)
 end
 
 -- Auto Farm auto ambil block: block habis di tas -> matikan Auto Farm secara otomatis ->
--- ambil block -> kembali ke titik awal -> nyalakan lagi Auto Farm secara otomatis.
+-- ambil block -> kembali ke titik awal / posisi Auto Farm -> nyalakan lagi Auto Farm secara otomatis.
 function Pabrik.takeBlockForFarm(blockId)
     if Pabrik.DropActive then return end
     local s = playerState()
-    local hx, hy = s and startNode(s)
-    local home = Guard.worldName()
+    local hx, hy
+    if State.FarmX >= 0 then
+        hx, hy = State.FarmX, State.FarmY
+    elseif s then
+        hx, hy = startNode(s)
+    end
+    local home = (State.FarmX >= 0 and State.FarmWorld ~= "" and State.FarmWorld) or Guard.worldName()
 
     Pabrik.DropActive = true
     Pabrik.DropId = (Pabrik.DropId or 0) + 1
@@ -7980,14 +8017,12 @@ function Pabrik.takeBlockForFarm(blockId)
                 updateStatus()
                 return
             end
-            local backOk = true
+            local backOk = false
             if hx and hy then
-                State.LastAction = ("Jalan balik ke titik awal farm (%d,%d)"):format(hx, hy)
-                updateStatus()
-                backOk = walkTo(hx, hy, 60, function() return not live() end)
-                if not backOk and live() then
-                    backOk = walkTo(hx, hy, 30, function() return not live() end)
-                end
+                backOk = walkBackTo(hx, hy, live, function(t)
+                    State.LastAction = t
+                    updateStatus()
+                end)
             end
 
             -- 4. Jika sudah kembali ke titik awal dan block tersedia, nyalakan lagi Auto Farm & Auto Collect
@@ -8089,11 +8124,7 @@ local function pabrikDrop(seed, n)
             end
             local backOk = true
             if hx and hy then
-                Pabrik.Status = ("Jalan balik ke titik awal pabrik (%d,%d)"):format(hx, hy)
-                backOk = walkTo(hx, hy, 60, function() return not live() end)
-                if not backOk and live() then
-                    backOk = walkTo(hx, hy, 30, function() return not live() end)
-                end
+                backOk = walkBackTo(hx, hy, live, function(t) Pabrik.Status = t end)
             end
 
             -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Pabrik & Auto Collect
@@ -8137,8 +8168,13 @@ task.spawn(function()
             local n = invCount(seed)
             local s = playerState()
             if s and n >= State.SeedDropAt and n > State.SeedKeep then
-                local hx, hy = startNode(s)
-                local home = Guard.worldName()
+                local hx, hy
+                if State.FarmX >= 0 then
+                    hx, hy = State.FarmX, State.FarmY
+                else
+                    hx, hy = startNode(s)
+                end
+                local home = (State.FarmX >= 0 and State.FarmWorld ~= "" and State.FarmWorld) or Guard.worldName()
                 local dropAmount = n - State.SeedKeep
 
                 Pabrik.DropActive = true
@@ -8194,12 +8230,10 @@ task.spawn(function()
                         updateStatus()
                         return
                     end
-                    State.LastAction = ("Jalan balik ke titik awal farm (%d,%d)"):format(hx, hy)
-                    updateStatus()
-                    local backOk = walkTo(hx, hy, 60, function() return not live() end)
-                    if not backOk and live() then
-                        backOk = walkTo(hx, hy, 30, function() return not live() end)
-                    end
+                    local backOk = walkBackTo(hx, hy, live, function(t)
+                        State.LastAction = t
+                        updateStatus()
+                    end)
 
                     -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Auto Farm & Auto Collect
                     if backOk and live() then
@@ -11088,6 +11122,66 @@ safe(function()
         Title = "Buka Grid Tile",
         Desc = "Kotak 5x5, tengah = karakter",
         Callback = function() GridGui.Enabled = true end,
+    })
+end)
+
+safe(function()
+    Box.FarmCtl:Button({
+        Title = "Simpan posisi Auto Farm",
+        Desc = "Kunci posisi wajib Auto Farm di tile sekarang (jika bukan di sini, Auto Farm tidak bisa mulai)",
+        Callback = function()
+            local x, y = Auto.here()
+            if not x then
+                notify("Auto Farm", "Kamu belum masuk world", 3)
+                return
+            end
+            State.FarmX, State.FarmY = x, y
+            State.FarmWorld = Guard.worldName()
+            notify("Auto Farm", ("Posisi Auto Farm dikunci di (%d,%d) world %s"):format(x, y, State.FarmWorld), 4)
+        end,
+    })
+end)
+
+safe(function()
+    Box.FarmCtl:Button({
+        Title = "Jalan ke posisi Auto Farm",
+        Desc = "Jalan otomatis menuju posisi Auto Farm yang sudah disimpan",
+        Callback = function()
+            if State.FarmX < 0 then
+                notify("Auto Farm", "Posisi Auto Farm belum disimpan", 3)
+                return
+            end
+            if State.Running then stopFarm() end
+            task.spawn(function()
+                local here = Guard.worldName()
+                if State.FarmWorld ~= "" and string.upper(here) ~= string.upper(State.FarmWorld) then
+                    notify("Auto Farm", "Masuk ke world " .. State.FarmWorld .. " dulu", 4)
+                    return
+                end
+                State.LastAction = ("Jalan ke posisi Auto Farm (%d,%d)"):format(State.FarmX, State.FarmY)
+                updateStatus()
+                local ok = Auto.walkTo(State.FarmX, State.FarmY, 60)
+                if ok then
+                    State.LastAction = ("Sampai di posisi Auto Farm (%d,%d)"):format(State.FarmX, State.FarmY)
+                    notify("Auto Farm", State.LastAction, 3)
+                else
+                    State.LastAction = ("Gagal jalan ke posisi Auto Farm (%d,%d)"):format(State.FarmX, State.FarmY)
+                    notify("Auto Farm", State.LastAction, 4)
+                end
+                updateStatus()
+            end)
+        end,
+    })
+end)
+
+safe(function()
+    Box.FarmCtl:Button({
+        Title = "Hapus posisi Auto Farm",
+        Desc = "Lepas kunci posisi (Auto Farm bisa mulai dari mana saja)",
+        Callback = function()
+            State.FarmX, State.FarmY, State.FarmWorld = -1, -1, ""
+            notify("Auto Farm", "Kunci posisi Auto Farm dihapus", 3)
+        end,
     })
 end)
 
