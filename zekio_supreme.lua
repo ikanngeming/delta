@@ -1762,16 +1762,24 @@ function Anim.bind(fn)
     local gu = (debug and debug.getupvalue) or getupvalue
     local su = (debug and debug.setupvalue) or setupvalue
     if not (gu and su) then return false end
-    local vals, last = {}, 0
-    for i = 1, 16 do
+    local vals, maxIdx = {}, 0
+    for i = 1, 32 do
         local ok, v = pcall(gu, fn, i)
         if not ok then break end
+        maxIdx = i
         vals[i] = v
-        if v ~= nil then last = i end
     end
-    for i = 1, last - 1 do
+    -- Prioritas 1: upvalue yang sudah berisi tabel aksi { t, facing, ... }
+    for i = 1, maxIdx do
         local v = vals[i]
-        if v == nil or (type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil) then
+        if type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil then
+            Anim.fn, Anim.idx, Anim.set = fn, i, su
+            return true
+        end
+    end
+    -- Prioritas 2: upvalue nil (belum ada aksi yang terekam)
+    for i = 1, maxIdx do
+        if vals[i] == nil then
             Anim.fn, Anim.idx, Anim.set = fn, i, su
             return true
         end
@@ -1781,10 +1789,13 @@ end
 
 local function isStateHolder(v)
     local fn = rawget(v, "state")
-    if type(fn) ~= "function" then return false end
+    if type(fn) ~= "function" then return false, false end
     local ok, s = pcall(fn)
-    return ok and type(s) == "table" and type(s.x) == "number" and type(s.y) == "number"
-        and s.facing ~= nil and s.vx ~= nil
+    if not (ok and type(s) == "table" and type(s.x) == "number" and type(s.y) == "number"
+        and s.facing ~= nil and s.vx ~= nil) then
+        return false, false
+    end
+    return true, s.active ~= false
 end
 
 -- Pastikan fungsi milik game, bukan milik script ini
@@ -1939,6 +1950,7 @@ local function findRefs()
     local inventoryRoots = {}
     Refs.World, Refs.Inv, Refs.SetTile, Refs.State, Refs.Punch, Refs.Menu = nil, nil, nil, nil, nil, nil
     Refs.StateOwner = nil
+    local stateActive = false
     Refs.Input, Refs.InputSource = nil, nil
     Refs.InvSource = nil
     Refs.Gems = nil
@@ -1966,9 +1978,12 @@ local function findRefs()
                     inventoryRoots[#inventoryRoots + 1] = { value = v, label = "data game" }
                 end
             end
-            if not Refs.State then
-                local ok, isHolder = pcall(isStateHolder, v)
-                if ok and isHolder then Refs.State, Refs.StateOwner = rawget(v, "state"), v end
+            if not stateActive then
+                local ok, isHolder, isActive = pcall(isStateHolder, v)
+                if ok and isHolder and (isActive or not Refs.State) then
+                    Refs.State, Refs.StateOwner = rawget(v, "state"), v
+                    stateActive = isActive == true
+                end
             end
             if not Refs.Menu then
                 local ok, isMenu = pcall(function()
@@ -2006,13 +2021,16 @@ local function findRefs()
                 Refs.SetTile = v
             elseif not Refs.Punch and isPunchFn(v) then
                 Refs.Punch = v
+            elseif not Refs.Arm and Anim.isArmFn(v) then
+                Refs.Arm = v
+                Anim.bind(v)
             end
             if not Refs.Inv and #inventoryRoots < 160 and Refs.inventoryFn(v) then
                 inventoryRoots[#inventoryRoots + 1] = { value = v, label = "fungsi game" }
             end
         end
-        if Refs.World and Refs.Inv and Refs.SetTile and Refs.State and Refs.Punch
-            and Refs.Menu and Refs.Gems and Refs.Hud and Refs.Others then break end
+        if Refs.World and Refs.Inv and Refs.SetTile and stateActive and Refs.Punch
+            and Refs.Menu and Refs.Gems and Refs.Hud and Refs.Others and Refs.Arm then break end
     end
     if not Refs.Inv then
         table.insert(inventoryRoots, 1, { value = Refs.World, label = "world" })
@@ -2312,9 +2330,10 @@ end
 local function getPlayerTile()
     if Refs.State then
         local ok, s = pcall(Refs.State)
-        if ok and type(s) == "table" and type(s.x) == "number" then
-            if s.active == false then return nil end
-            return math.floor(s.x) + State.CalibX, math.floor(s.y - 0.475) + State.CalibY
+        if ok and type(s) == "table" and type(s.x) == "number" and type(s.y) == "number" then
+            if s.active ~= false then
+                return math.floor(s.x) + State.CalibX, math.floor(s.y - 0.475) + State.CalibY
+            end
         end
     end
     local v = getView()
@@ -2555,24 +2574,48 @@ end
 local TakeDropRemote = WorldRemotes:FindFirstChild("TakeDrop") -- game lama saja
 
 -- Fungsi tangan game dipanggil dari fungsi gambar yang terhubung ke RenderStepped:
--- cukup periksa upvalue fungsi-fungsi itu (jauh lebih ringan dari scan getgc).
+-- periksa upvalue hingga 2 tingkat, lalu cadangan getgc() jika belum ketemu.
 function Anim.findFast()
-    if not getconnections or Anim.fn then return Anim.fn ~= nil end
-    for _, name in ipairs({ "RenderStepped", "Heartbeat", "PreRender", "Stepped" }) do
-        local okS, sig = pcall(function() return RunService[name] end)
-        if okS and sig then
-            local ok, conns = pcall(getconnections, sig)
-            if ok and type(conns) == "table" then
-                for _, c in ipairs(conns) do
-                    local okf, fn = pcall(function() return c.Function end)
-                    if okf and type(fn) == "function" then
-                        for _, u in pairs(getUpvalues(fn)) do
-                            if type(u) == "function" and Anim.isArmFn(u) then
-                                Refs.Arm = u
-                                return Anim.bind(u)
-                            end
+    if Anim.fn and Anim.idx and Anim.set then return true end
+    if getconnections then
+        local seen = {}
+        local function scanFn(fn, depth)
+            if type(fn) ~= "function" or seen[fn] or depth > 2 then return false end
+            seen[fn] = true
+            if Anim.isArmFn(fn) then
+                Refs.Arm = fn
+                if Anim.bind(fn) then return true end
+            end
+            for _, u in pairs(getUpvalues(fn)) do
+                if type(u) == "function" and scanFn(u, depth + 1) then
+                    return true
+                end
+            end
+            return false
+        end
+        for _, name in ipairs({ "RenderStepped", "Heartbeat", "PreRender", "Stepped" }) do
+            local okS, sig = pcall(function() return RunService[name] end)
+            if okS and sig then
+                local ok, conns = pcall(getconnections, sig)
+                if ok and type(conns) == "table" then
+                    for _, c in ipairs(conns) do
+                        local okf, fn = pcall(function() return c.Function end)
+                        if okf and type(fn) == "function" and scanFn(fn, 0) then
+                            return true
                         end
                     end
+                end
+            end
+        end
+    end
+    if Refs.Arm and Anim.bind(Refs.Arm) then return true end
+    if type(getgc) == "function" then
+        local okGC, objs = pcall(getgc, false)
+        if okGC and type(objs) == "table" then
+            for _, v in ipairs(objs) do
+                if type(v) == "function" and isGameFn(v) and Anim.isArmFn(v) then
+                    Refs.Arm = v
+                    if Anim.bind(v) then return true end
                 end
             end
         end
@@ -3875,10 +3918,16 @@ local function punchReach() return hudRange("punchRange", 2.5) end
 local function buildReach() return hudRange("buildRange", 2.5) end
 
 local function playerState()
-    if not Refs.State then return nil end
-    local ok, s = pcall(Refs.State)
-    if ok and type(s) == "table" and type(s.x) == "number" and type(s.y) == "number" and s.active ~= false then
-        return s
+    if Refs.State then
+        local ok, s = pcall(Refs.State)
+        if ok and type(s) == "table" and type(s.x) == "number" and type(s.y) == "number" then
+            if s.active ~= false then return s end
+            -- Jika state yang tersimpan nonaktif padahal world sudah masuk (mis. setelah pindah world),
+            -- coba terima jika world memang ada dan posisi valid.
+            if Refs.World and (s.x > 0 or s.y > 0) and getView() ~= nil then
+                return s
+            end
+        end
     end
     return nil
 end
@@ -4333,9 +4382,17 @@ end
 -- ===== ANIMASI AKSI (hanya tampilan di layar sendiri, tidak mengirim apa pun ke server) =====
 -- Tangan karakter mengarah ke tile (sama seperti saat pemain memukul / memasang sendiri).
 function Anim.swing(x, y, kind)
-    if not (Anim.fn and Anim.idx and Anim.set) then return end
+    if not (Anim.fn and Anim.idx and Anim.set) then
+        local now = os.clock()
+        if now >= (Anim.nextTry or 0) then
+            Anim.nextTry = now + 5
+            pcall(Anim.findFast)
+        end
+        if not (Anim.fn and Anim.idx and Anim.set) then return end
+    end
     local s = playerState()
-    local facing = (s and x + 0.5 < s.x) and -1 or 1
+    local px = s and s.x or (getPlayerTile() or x)
+    local facing = (x + 0.5 < px) and -1 or 1
     pcall(Anim.set, Anim.fn, Anim.idx, { t = os.clock(), x = x + 0.5, y = y + 0.5, facing = facing, kind = kind })
 end
 
@@ -10401,7 +10458,7 @@ Auto.stopWalk = function() Move.Homing = false end
 Auto.here = function()
     local s = playerState()
     if s then return startNode(s) end
-    return nil
+    return getPlayerTile()
 end
 Auto.startClear = startClear
 Auto.startFarmer = startFarmer
@@ -11450,8 +11507,11 @@ safe(function()
         Value = State.Visual,
         Callback = function(on)
             State.Visual = on
+            if on and not Anim.fn then
+                pcall(Anim.findFast)
+            end
             if on and not Anim.fn and Refs.World then
-                notify("Animasi", "Fungsi animasi game tidak ketemu (tekan 'Hubungkan ke game')", 4)
+                notify("Animasi", "Fungsi animasi game belum ketemu (coba tekan 'Hubungkan ke game')", 4)
             end
         end,
     })
