@@ -1515,6 +1515,10 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         for _, e in ipairs(Config.List) do
             local t = {}
             for _, k in ipairs(e.keys) do t[k] = e.tbl[k] end
+            if e.name == "Farm" and Pabrik and Pabrik.SavedCollect then
+                t.AutoCollect = Pabrik.SavedCollect.auto == true
+                t.CollectAround = Pabrik.SavedCollect.around == true
+            end
             out[e.name] = t
         end
         return out
@@ -1579,6 +1583,7 @@ Config.add("Farm", State, {
     "Mode", "PlaceMs", "BreakMs", "AfterBreakMs", "HitsOverride", "SelectedId", "Offsets",
     "CalibX", "CalibY", "AntiAfk", "MutePunch", "Visual", "LiteMode", "AutoCollect", "MultiTarget",
     "CollectAround", "CollectRadius", "CollectMode",
+    "SeedDropAt", "SeedKeep", "FarmX", "FarmY", "FarmWorld",
 })
 Config.add("Clear", Clear, { "UseBlock", "ScaffoldId", "Collect", "Sweep" })
 Config.add("Farmer", Farmer, {
@@ -1600,7 +1605,8 @@ Config.add("Bangun", Build, { "BlockId", "ThenPabrik", "BreakX", "BreakY", "Tile
 Config.add("Vending", Vend, { "Mode", "Point", "Items", "DropX", "DropY" })
 Config.add("Pabrik", Pabrik, {
     "SeedId", "WholeWorld", "Tiles", "BreakX", "BreakY",
-    "Drop", "Keep", "DropAt", "DropWorld", "DropX", "DropY",
+    "Drop", "Keep", "DropAt", "DropWorld", "DropX", "DropY", "DropDir",
+    "AutoTake", "TakeWorld", "TakeX", "TakeY",
 })
 Config.add("Bahasa", I18N, { "Saved", "Ask" })
 I18N.Lang = (I18N.Saved == "en") and "en" or "id"
