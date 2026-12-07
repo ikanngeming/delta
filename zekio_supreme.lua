@@ -1753,21 +1753,31 @@ function Anim.isArmFn(fn)
     if not getconsts then return false end
     local ok, consts = pcall(getconsts, fn)
     if not ok or type(consts) ~= "table" then return false end
-    local a, b, c = false, false, false
+    local hasForearm, hits = false, 0
     for _, k in pairs(consts) do
-        if k == "forearm" then a = true
-        elseif k == "heldReach" then b = true
-        elseif k == "punchReach" then c = true end
+        if k == "forearm" then
+            hasForearm = true
+        elseif k == "heldReach" or k == "punchReach" or k == "punch" or k == "build" or k == "facing" then
+            hits += 1
+        end
     end
-    return a and b and c
+    return hasForearm and hits >= 1
+end
+
+local function isActionTable(v)
+    return type(v) == "table"
+        and type(rawget(v, "t")) == "number"
+        and type(rawget(v, "facing")) == "number"
+        and type(rawget(v, "x")) == "number"
+        and type(rawget(v, "y")) == "number"
 end
 
 -- Cari nomor upvalue "aksi terakhir" (tabel {t, x, y, facing} atau nil) di fungsi tangan.
 -- Upvalue ini dipakai bersama oleh kode input & gambar karakter game, jadi cukup diganti sekali.
-function Anim.bind(fn)
+function Anim.bind(fn, strictTable)
     local gu = (debug and debug.getupvalue) or getupvalue
     local su = (debug and debug.setupvalue) or setupvalue
-    if not (gu and su) then return false end
+    if not gu then return false end
     local vals, maxIdx = {}, 0
     for i = 1, 32 do
         local ok, v = pcall(gu, fn, i)
@@ -1775,14 +1785,15 @@ function Anim.bind(fn)
         maxIdx = i
         vals[i] = v
     end
-    -- Prioritas 1: upvalue yang sudah berisi tabel aksi { t, facing, ... }
+    -- Prioritas 1: upvalue yang sudah berisi tabel aksi { t, x, y, facing, ... }
     for i = 1, maxIdx do
         local v = vals[i]
-        if type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil then
-            Anim.fn, Anim.idx, Anim.set = fn, i, su
+        if isActionTable(v) or (type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil) then
+            Anim.fn, Anim.idx, Anim.set, Anim.actionTbl = fn, i, su, v
             return true
         end
     end
+    if strictTable or not su then return false end
     -- Prioritas 2: upvalue nil (belum ada aksi yang terekam)
     for i = 1, maxIdx do
         if vals[i] == nil then
@@ -2057,7 +2068,7 @@ local function refsText()
         .. " | Drop: " .. (Drops.list and "OK" or "TIDAK")
         .. " | Pohon: " .. (Refs.Trees and "OK" or "TIDAK")
         .. " | Pemain: " .. (Refs.Others and "OK" or "TIDAK")
-        .. " | Animasi: " .. (Anim.fn and "OK" or "TIDAK")
+        .. " | Animasi: " .. ((Anim.fn or Anim.actionTbl) and "OK" or "TIDAK")
         .. " | Dropdown: " .. (UI.DropErr and ("ERROR " .. tostring(UI.DropErr))
             or (not Refs.inventoryOK(Refs.Inv) and "menunggu inventori") or (UI.DropOk and "OK" or "-"))
         .. "\nKontrol gerak: " .. tostring(AutoInput and AutoInput.status and AutoInput.status() or "belum diperiksa")
@@ -2580,25 +2591,35 @@ end
 local TakeDropRemote = WorldRemotes:FindFirstChild("TakeDrop") -- game lama saja
 
 -- Fungsi tangan game dipanggil dari fungsi gambar yang terhubung ke RenderStepped:
--- periksa upvalue hingga 2 tingkat, lalu cadangan getgc() jika belum ketemu.
+-- periksa upvalue hingga 3 tingkat, juga cek Refs.Punch/SetTile & tabel aksi di getgc().
 function Anim.findFast()
-    if Anim.fn and Anim.idx and Anim.set then return true end
-    if getconnections then
-        local seen = {}
-        local function scanFn(fn, depth)
-            if type(fn) ~= "function" or seen[fn] or depth > 2 then return false end
-            seen[fn] = true
-            if Anim.isArmFn(fn) then
-                Refs.Arm = fn
-                if Anim.bind(fn) then return true end
-            end
-            for _, u in pairs(getUpvalues(fn)) do
-                if type(u) == "function" and scanFn(u, depth + 1) then
-                    return true
-                end
-            end
-            return false
+    if (Anim.fn and Anim.idx and Anim.set) or Anim.actionTbl then return true end
+    local seen = {}
+    local function scanFn(fn, depth)
+        if type(fn) ~= "function" or seen[fn] or depth > 3 then return false end
+        seen[fn] = true
+        if Anim.isArmFn(fn) then
+            Refs.Arm = fn
+            if Anim.bind(fn, false) then return true end
         end
+        if Anim.bind(fn, true) then
+            Refs.Arm = fn
+            return true
+        end
+        for _, u in pairs(getUpvalues(fn)) do
+            if type(u) == "function" and scanFn(u, depth + 1) then
+                return true
+            elseif isActionTable(u) then
+                Anim.actionTbl = u
+                return true
+            end
+        end
+        return false
+    end
+    if Refs.Arm and Anim.bind(Refs.Arm, false) then return true end
+    if Refs.Punch and scanFn(Refs.Punch, 0) then return true end
+    if Refs.SetTile and scanFn(Refs.SetTile, 0) then return true end
+    if getconnections then
         for _, name in ipairs({ "RenderStepped", "Heartbeat", "PreRender", "Stepped" }) do
             local okS, sig = pcall(function() return RunService[name] end)
             if okS and sig then
@@ -2614,14 +2635,18 @@ function Anim.findFast()
             end
         end
     end
-    if Refs.Arm and Anim.bind(Refs.Arm) then return true end
     if type(getgc) == "function" then
         local okGC, objs = pcall(getgc, false)
         if okGC and type(objs) == "table" then
             for _, v in ipairs(objs) do
-                if type(v) == "function" and isGameFn(v) and Anim.isArmFn(v) then
-                    Refs.Arm = v
-                    if Anim.bind(v) then return true end
+                if type(v) == "function" and isGameFn(v) then
+                    if Anim.isArmFn(v) then
+                        Refs.Arm = v
+                        if Anim.bind(v, false) then return true end
+                    elseif Anim.bind(v, true) then
+                        Refs.Arm = v
+                        return true
+                    end
                 end
             end
         end
@@ -4388,18 +4413,31 @@ end
 -- ===== ANIMASI AKSI (hanya tampilan di layar sendiri, tidak mengirim apa pun ke server) =====
 -- Tangan karakter mengarah ke tile (sama seperti saat pemain memukul / memasang sendiri).
 function Anim.swing(x, y, kind)
-    if not (Anim.fn and Anim.idx and Anim.set) then
+    if not ((Anim.fn and Anim.idx and Anim.set) or Anim.actionTbl) then
         local now = os.clock()
         if now >= (Anim.nextTry or 0) then
             Anim.nextTry = now + 5
             pcall(Anim.findFast)
         end
-        if not (Anim.fn and Anim.idx and Anim.set) then return end
+        if not ((Anim.fn and Anim.idx and Anim.set) or Anim.actionTbl) then return end
     end
     local s = playerState()
     local px = s and s.x or (getPlayerTile() or x)
     local facing = (x + 0.5 < px) and -1 or 1
-    pcall(Anim.set, Anim.fn, Anim.idx, { t = os.clock(), x = x + 0.5, y = y + 0.5, facing = facing, kind = kind })
+    local tnow = os.clock()
+    if Anim.fn and Anim.idx and Anim.set then
+        local act = { t = tnow, x = x + 0.5, y = y + 0.5, facing = facing, kind = kind }
+        Anim.actionTbl = act
+        pcall(Anim.set, Anim.fn, Anim.idx, act)
+    elseif type(Anim.actionTbl) == "table" then
+        pcall(function()
+            Anim.actionTbl.t = tnow
+            Anim.actionTbl.x = x + 0.5
+            Anim.actionTbl.y = y + 0.5
+            Anim.actionTbl.facing = facing
+            Anim.actionTbl.kind = kind
+        end)
+    end
 end
 
 -- Efek asap kecil saat block dipasang (pakai efek "place" game)
@@ -11513,11 +11551,11 @@ safe(function()
         Value = State.Visual,
         Callback = function(on)
             State.Visual = on
-            if on and not Anim.fn then
+            if on and not (Anim.fn or Anim.actionTbl) then
                 pcall(Anim.findFast)
             end
-            if on and not Anim.fn and Refs.World then
-                notify("Animasi", "Fungsi animasi game belum ketemu (coba tekan 'Hubungkan ke game')", 4)
+            if on and not (Anim.fn or Anim.actionTbl) then
+                notify("Animasi", "Animasi aktif; pukul/pasang 1x secara manual jika tangan belum muncul", 4)
             end
         end,
     })
@@ -14556,7 +14594,7 @@ local function reconnect(show)
     Drops.LastError = nil
     Auto.findTreeRefs()
     table.clear(DropFailUntil)
-    Anim.fn, Anim.idx = nil, nil
+    Anim.fn, Anim.idx, Anim.actionTbl = nil, nil, nil
     pcall(Anim.findFast)
     if State.LiteMode then setLite(true) end
     if Misc.InfJump then hookJammer() end
