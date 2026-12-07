@@ -588,6 +588,8 @@ local Pabrik = {
     DropAt = 200,        -- drop kalau seed sudah sebanyak ini
     DropWorld = "",      -- "" = world ini | "WORLD" | "WORLD:ID"
     DropX = -1, DropY = -1,
+    DropDir = "Kanan",   -- "Kanan" | "Kiri" | "Otomatis"
+    SavedCollect = nil,  -- status AutoCollect & CollectAround sebelum auto drop/ambil
     AutoTake = true,     -- ambil block otomatis kalau block habis di tas
     TakeWorld = "",      -- "" = world ini | "WORLD" | "WORLD:ID"
     TakeX = -1, TakeY = -1,
@@ -7479,6 +7481,52 @@ local function goWorld(name, door, live)
     return ok, err
 end
 
+-- Arahkan karakter menghadap Kanan atau Kiri sebelum drop
+local function faceDropDir(dir, live)
+    if dir ~= "Kanan" and dir ~= "Kiri" then return end
+    local wantRight = (dir == "Kanan")
+    for _ = 1, 3 do
+        if live and not live() then break end
+        local st = playerState()
+        if st then
+            local isRight = (st.facing or 1) > 0
+            if isRight == wantRight then return end
+        end
+        local was = AutoInput.active
+        AutoInput.active = true
+        AutoInput.right = wantRight
+        AutoInput.left = not wantRight
+        task.wait(0.06)
+        releaseInput()
+        AutoInput.active = was and (not live or live())
+        task.wait(0.15)
+    end
+end
+
+-- Matikan Auto Collect & Collect Around saat auto drop / auto ambil, lalu nyalakan lagi saat kembali
+local function pauseCollectForTrip()
+    if not Pabrik.SavedCollect then
+        Pabrik.SavedCollect = {
+            auto = State.AutoCollect == true,
+            around = State.CollectAround == true,
+        }
+    end
+    State.AutoCollect = false
+    State.CollectAround = false
+    if UI.AutoCollectToggle then pcall(function() UI.AutoCollectToggle:Set(false) end) end
+    if UI.CollectAroundToggle then pcall(function() UI.CollectAroundToggle:Set(false) end) end
+end
+
+local function restoreCollectAfterTrip()
+    local saved = Pabrik.SavedCollect
+    if not saved then return end
+    Pabrik.SavedCollect = nil
+    State.AutoCollect = saved.auto == true
+    State.CollectAround = saved.around == true
+    if UI.AutoCollectToggle then pcall(function() UI.AutoCollectToggle:Set(State.AutoCollect) end) end
+    if UI.CollectAroundToggle then pcall(function() UI.CollectAroundToggle:Set(State.CollectAround) end) end
+end
+
 -- Drop pakai fungsi drop game (item jatuh di depan karakter)
 local function dropItems(id, n, live)
     local world, inventory = Refs.World, Refs.Inv
@@ -7515,8 +7563,8 @@ local function dropItems(id, n, live)
         if candidate > 0 and stableAt and os.clock() - stableAt >= 0.4 then
             gotTotal = gotTotal + candidate
             if gotTotal < wanted then task.wait(0.35) end
-        elseif accepted == false and not flipped then
-            -- Retry a facing change only after an explicit rejection. A void
+        elseif accepted == false and not flipped and Pabrik.DropDir == "Otomatis" then
+            -- Retry a facing change only after an explicit rejection when direction is Otomatis.
             -- response might still be in flight, so it must never be duplicated.
             flipped = true
             local st, was = playerState(), AutoInput.active
@@ -7570,6 +7618,7 @@ local function dropTrip(items, live, say)
         end
     end
     if ok and live() then
+        faceDropDir(Pabrik.DropDir, live)
         local s = playerState()
         if s then Pabrik.Zone = { world = Guard.worldName(), x = s.x, y = s.y - 0.475 } end
         for _, it in ipairs(items) do
@@ -7622,6 +7671,7 @@ function Pabrik.cancelDrop()
     Pabrik.Traveling = false
     State.DropPause = false
     Move.Homing = false
+    restoreCollectAfterTrip()
     autoEnd()
 end
 
@@ -7795,10 +7845,11 @@ local function pabrikTake(blockId)
         return alive() and Pabrik.DropActive and Pabrik.DropId == dropId
     end
 
-    -- 1. Matikan Pabrik secara otomatis sebelum ambil block
+    -- 1. Matikan Pabrik & Auto Collect secara otomatis sebelum ambil block
+    pauseCollectForTrip()
     Pabrik.stop()
     Pabrik.Traveling = true
-    Pabrik.Status = "Block habis: Pabrik dimatikan otomatis untuk ambil " .. itemName(blockId)
+    Pabrik.Status = "Block habis: Pabrik & Auto Collect dimatikan otomatis untuk ambil " .. itemName(blockId)
 
     task.spawn(function()
         local runOk, runErr = pcall(function()
@@ -7839,11 +7890,12 @@ local function pabrikTake(blockId)
                 end
             end
 
-            -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Pabrik
+            -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Pabrik & Auto Collect
             if backOk and live() then
                 Pabrik.DropActive = false
                 Pabrik.DropSource = nil
                 Pabrik.Traveling = false
+                restoreCollectAfterTrip()
                 Pabrik.start()
                 Pabrik.TakeError, Pabrik.TakeOffUntil = takeErr, takeOffUntil
                 Pabrik.Status = (got or 0) > 0
@@ -7883,13 +7935,14 @@ function Pabrik.takeBlockForFarm(blockId)
         return alive() and Pabrik.DropActive and Pabrik.DropId == dropId
     end
 
-    -- 1. Matikan Auto Farm secara otomatis sebelum ambil block
+    -- 1. Matikan Auto Farm & Auto Collect secara otomatis sebelum ambil block
+    pauseCollectForTrip()
     State.DropPause = true
     Pabrik.Traveling = true
     State.Quiet = true
     stopFarm()
     State.Quiet = false
-    State.LastAction = "Block habis: Auto Farm dimatikan otomatis untuk ambil " .. itemName(blockId)
+    State.LastAction = "Block habis: Auto Farm & Auto Collect dimatikan otomatis untuk ambil " .. itemName(blockId)
     updateStatus()
 
     task.spawn(function()
@@ -7937,12 +7990,13 @@ function Pabrik.takeBlockForFarm(blockId)
                 end
             end
 
-            -- 4. Jika sudah kembali ke titik awal dan block tersedia, nyalakan lagi Auto Farm
+            -- 4. Jika sudah kembali ke titik awal dan block tersedia, nyalakan lagi Auto Farm & Auto Collect
             if backOk and live() then
                 Pabrik.DropActive = false
                 Pabrik.DropSource = nil
                 State.DropPause = false
                 Pabrik.Traveling = false
+                restoreCollectAfterTrip()
                 if invCount(blockId) > 0 then
                     startFarm()
                     State.TakeError, State.TakeOffUntil = nil, 0
@@ -7996,10 +8050,11 @@ local function pabrikDrop(seed, n)
         return alive() and Pabrik.DropActive and Pabrik.DropId == dropId
     end
 
-    -- 1. Matikan Pabrik secara otomatis sebelum auto drop
+    -- 1. Matikan Pabrik & Auto Collect secara otomatis sebelum auto drop
+    pauseCollectForTrip()
     Pabrik.stop()
     Pabrik.Traveling = true
-    Pabrik.Status = "Pabrik dimatikan otomatis untuk auto drop"
+    Pabrik.Status = "Pabrik & Auto Collect dimatikan otomatis untuk auto drop"
 
     task.spawn(function()
         local runOk, runErr = pcall(function()
@@ -8041,11 +8096,12 @@ local function pabrikDrop(seed, n)
                 end
             end
 
-            -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Pabrik
+            -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Pabrik & Auto Collect
             if backOk and live() then
                 Pabrik.DropActive = false
                 Pabrik.DropSource = nil
                 Pabrik.Traveling = false
+                restoreCollectAfterTrip()
                 Pabrik.start()
                 Pabrik.DropError, Pabrik.DropOffUntil = dropErr, dropOffUntil
                 Pabrik.Status = dropErr and ("Drop tertunda: " .. dropErr)
@@ -8093,13 +8149,14 @@ task.spawn(function()
                     return alive() and Pabrik.DropActive and Pabrik.DropId == dropId
                 end
 
-                -- 1. Matikan Auto Farm secara otomatis sebelum auto drop
+                -- 1. Matikan Auto Farm & Auto Collect secara otomatis sebelum auto drop
+                pauseCollectForTrip()
                 State.DropPause = true
                 Pabrik.Traveling = true
                 State.Quiet = true
                 stopFarm()
                 State.Quiet = false
-                State.LastAction = "Auto Farm dimatikan otomatis untuk auto drop"
+                State.LastAction = "Auto Farm & Auto Collect dimatikan otomatis untuk auto drop"
                 updateStatus()
 
                 local runOk, runErr = pcall(function()
@@ -8144,12 +8201,13 @@ task.spawn(function()
                         backOk = walkTo(hx, hy, 30, function() return not live() end)
                     end
 
-                    -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Auto Farm
+                    -- 4. Jika sudah kembali ke titik awal, nyalakan lagi Auto Farm & Auto Collect
                     if backOk and live() then
                         Pabrik.DropActive = false
                         Pabrik.DropSource = nil
                         State.DropPause = false
                         Pabrik.Traveling = false
+                        restoreCollectAfterTrip()
                         startFarm()
                         State.DropError, State.DropOffUntil = dropErr, dropOffUntil
                         State.LastAction = dropErr and ("Drop tertunda: " .. dropErr)
@@ -10987,7 +11045,7 @@ safe(function()
 end)
 
 safe(function()
-    Box.FarmCtl:Toggle({
+    UI.AutoCollectToggle = Box.FarmCtl:Toggle({
         Title = "Auto Collect",
         Desc = "Ambil drop di semua tile grid (caranya ikut Mode collect)",
         Value = State.AutoCollect,
@@ -11009,7 +11067,7 @@ safe(function()
 end)
 
 safe(function()
-    Box.FarmCtl:Toggle({
+    UI.CollectAroundToggle = Box.FarmCtl:Toggle({
         Title = "Collect di sekitar karakter",
         Desc = "Mode Remote: ambil dalam radius meski Auto Farm mati atau Grid kosong",
         Value = State.CollectAround,
@@ -14202,6 +14260,21 @@ do (function()
         })
     end)
 
+    safe(function()
+        dBox:Dropdown({
+            Title = "Arah drop",
+            Desc = "Arah karakter menghadap saat menjatuhkan item (Kanan / Kiri / Otomatis)",
+            Values = { "Kanan", "Kiri", "Otomatis" },
+            Value = Pabrik.DropDir,
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v == "Kanan" or v == "Kiri" or v == "Otomatis" then
+                    Pabrik.DropDir = v
+                end
+            end,
+        })
+    end)
+
     local tBox = box(DTab, "Auto ambil block (jika habis)", true)
 
     safe(function()
@@ -14275,7 +14348,7 @@ do (function()
                         .. (Pabrik.TakeX >= 0 and (" (" .. Pabrik.TakeX .. "," .. Pabrik.TakeY .. ")") or " (titik kedatangan)")
                 end
                 local txt = table.concat({
-                    "Drop   : " .. point,
+                    "Drop   : " .. point .. " | arah: " .. tostring(Pabrik.DropDir or "Kanan"),
                     "Ambil  : " .. (Pabrik.AutoTake and takePoint or "mati"),
                     "Dipakai: Pabrik & Auto Farm (otomatis matikan -> proses -> balik -> nyalakan lagi)",
                     ("Di-drop: Pabrik %d | Auto Farm %d"):format(Pabrik.Dropped, State.Dropped),
