@@ -587,6 +587,8 @@ local Pabrik = {
     BreakX = -1, BreakY = -1,
     PlantX = -1, PlantY = -1, -- titik mulai tanam (-1 = bebas)
     PlantDir = "Kanan",  -- "Kanan" (tanam x >= PlantX) | "Kiri" (tanam x <= PlantX)
+    BlockFirst = true,   -- habiskan block di tas & tempat drop/ambil block dulu sebelum tanam
+    AutoTakeSeed = true, -- ambil seed otomatis di titik drop seed jika seed habis saat mau tanam
     BreakSec = 60,       -- lama 1 sesi break sebelum cek pohon lagi
     Drop = true,
     Keep = 50,           -- seed yang disisakan untuk ditanam lagi
@@ -1616,7 +1618,7 @@ Config.add("Bangun", Build, { "BlockId", "ThenPabrik", "BreakX", "BreakY", "Tile
 Config.add("Vending", Vend, { "Mode", "Point", "Items", "DropX", "DropY" })
 Config.add("Pabrik", Pabrik, {
     "SeedId", "WholeWorld", "Tiles", "BreakWorld", "BreakX", "BreakY",
-    "PlantX", "PlantY", "PlantDir",
+    "PlantX", "PlantY", "PlantDir", "BlockFirst", "AutoTakeSeed",
     "Drop", "Keep", "DropAt", "DropWorld", "DropX", "DropY", "DropDir",
     "DropBlock", "KeepBlock", "DropBlockAt", "DropBlockWorld", "DropBlockX", "DropBlockY",
     "AutoTake", "TakeWorld", "TakeX", "TakeY",
@@ -8870,7 +8872,7 @@ local function pabrikStep(o)
                 local hasBlockSource = Pabrik.AutoTake and (Pabrik.takePointSet()
                     or Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
                     and os.clock() >= (Pabrik.TakeOffUntil or 0)
-                if o.breakMode == "always" and invCount(o.seed) < CAP and (remBlocks > 0 or hasBlockSource) then
+                if Pabrik.BlockFirst and o.breakMode == "always" and invCount(o.seed) < CAP and (remBlocks > 0 or hasBlockSource) then
                     o.phase = "ambil"
                     return "break"
                 end
@@ -8884,7 +8886,7 @@ local function pabrikStep(o)
 
     if o.phase == "tanam" then
         -- Jangan jalan tanam seed jika masih ada block di inventory atau di tempat ambil/drop block
-        if o.breakMode == "always" and seeds < CAP and breakReady() then
+        if Pabrik.BlockFirst and o.breakMode == "always" and seeds < CAP and breakReady() then
             local hasBlockSource = Pabrik.AutoTake and (Pabrik.takePointSet()
                 or Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
                 and os.clock() >= (Pabrik.TakeOffUntil or 0)
@@ -8895,7 +8897,7 @@ local function pabrikStep(o)
             end
         end
         -- Jika seed habis di tas, ambil dari titik drop seed
-        if seeds <= 0 and o.drop and Pabrik.pointSet() and not Pabrik.DropActive
+        if seeds <= 0 and o.drop and Pabrik.AutoTakeSeed and Pabrik.pointSet() and not Pabrik.DropActive
             and os.clock() >= (Pabrik.TakeSeedOffUntil or 0) then
             pabrikTakeSeed(o.seed)
             return "take"
@@ -8972,7 +8974,7 @@ local function pabrikLoop(runId)
         if r ~= "idle" then o.stuckAt = nil end
         if r == "idle" then
             local seeds, blocks = invCount(o.seed), invCount(o.block)
-            local canTakeSeed = Pabrik.pointSet() and os.clock() >= (Pabrik.TakeSeedOffUntil or 0)
+            local canTakeSeed = Pabrik.AutoTakeSeed and Pabrik.pointSet() and os.clock() >= (Pabrik.TakeSeedOffUntil or 0)
             if not nextReady and (nReady or 0) == 0 and seeds <= 0 and blocks <= 0
                 and not o.takePending and not o.takeUnreadable and not canTakeSeed then
                 if Pabrik.stop then Pabrik.stop("Seed & block habis, tidak ada pohon tumbuh") end
@@ -14340,6 +14342,24 @@ do (function()
                 if type(v) == "table" then v = v[1] end
                 if v == "Kanan" or v == "Kiri" then Pabrik.PlantDir = v end
             end,
+        })
+    end)
+
+    safe(function()
+        pPlant:Toggle({
+            Title = "Habiskan block dulu sebelum tanam",
+            Desc = "Jika masih ada block di tas atau di titik ambil/drop block, tidak akan tanam seed dulu",
+            Value = Pabrik.BlockFirst,
+            Callback = function(on) Pabrik.BlockFirst = on end,
+        })
+    end)
+
+    safe(function()
+        pPlant:Toggle({
+            Title = "Auto ambil seed di titik drop",
+            Desc = "Jika seed habis saat mau tanam, otomatis ambil seed di Titik Drop Seed",
+            Value = Pabrik.AutoTakeSeed,
+            Callback = function(on) Pabrik.AutoTakeSeed = on end,
         })
     end)
 
