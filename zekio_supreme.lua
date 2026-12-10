@@ -7703,7 +7703,7 @@ local function pabrikBreak(o)
             end
             if not o.live() or sd >= CAP
                 or (o.drop and Pabrik.Drop and Pabrik.pointSet() and sd >= Pabrik.DropAt and sd > Pabrik.Keep and os.clock() >= (Pabrik.DropOffUntil or 0))
-                or (o.drop and Pabrik.DropBlock and Pabrik.blockDropPointSet() and bk >= Pabrik.DropBlockAt and bk > Pabrik.KeepBlock and os.clock() >= (Pabrik.DropBlockOffUntil or 0))
+                or (o.drop and Pabrik.DropBlock and not Pabrik.PendingBreak and Pabrik.blockDropPointSet() and bk >= Pabrik.DropBlockAt and bk > Pabrik.KeepBlock and os.clock() >= (Pabrik.DropBlockOffUntil or 0))
                 or (o.breakMode ~= "always" and sd >= BOOT_SEEDS)
                 or (not Drops.WorkBusy and os.clock() - lastActAt > 8) then -- 8 detik tidak ada place / pukul: jangan diam di sini
                 State.Running = false
@@ -8282,9 +8282,10 @@ local function pabrikTake(blockId)
             task.wait(0.8)
             if not live() then return end
 
-            -- 2. Jalankan kode ambil block (dari Titik Ambil, atau dari Titik Drop Block jika Titik Ambil belum diatur)
+            -- 2. Jalankan kode ambil block (dari Titik Ambil, atau dari Titik Drop Block hanya jika Auto Drop Block mati)
             local targetOverride = nil
-            if not Pabrik.takePointSet() and (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "") then
+            if not Pabrik.takePointSet() and not Pabrik.DropBlock
+                and (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "") then
                 targetOverride = {
                     world = Pabrik.DropBlockWorld,
                     x = Pabrik.DropBlockX,
@@ -8326,11 +8327,16 @@ local function pabrikTake(blockId)
                 Pabrik.DropActive = false
                 Pabrik.DropSource = nil
                 Pabrik.Traveling = false
+                -- Tandai block yang baru diambil agar langsung di-break, BUKAN langsung di-drop lagi
+                if (got or 0) > 0 and invCount(blockId) > 0 then
+                    Pabrik.PendingBreak = true
+                    Pabrik.StartPhase = "break"
+                end
                 restoreCollectAfterTrip()
                 Pabrik.start()
                 Pabrik.TakeError, Pabrik.TakeOffUntil = takeErr, takeOffUntil
                 Pabrik.Status = (got or 0) > 0
-                    and ("Ambil " .. itemName(blockId) .. " +" .. got .. ", Pabrik dinyalakan lagi")
+                    and ("Ambil " .. itemName(blockId) .. " +" .. got .. ", lanjut break")
                     or ("Ambil block tertunda: " .. tostring(takeErr))
             elseif live() then
                 Pabrik.Status = "Gagal balik ke titik awal pabrik, Pabrik tidak dinyalakan lagi"
@@ -8771,11 +8777,33 @@ local function breakReady()
     return bDoor ~= nil or (bName ~= "" and bName ~= home)
 end
 
+local function canAutoTakeBlock()
+    if not Pabrik.AutoTake or os.clock() < (Pabrik.TakeOffUntil or 0) then return false end
+    if Pabrik.takePointSet() then
+        -- Hindari tabrakan jika Auto Drop Block aktif ke titik yang sama persis dengan Titik Ambil Block
+        if Pabrik.DropBlock then
+            local tName, tDoor = parseTakeTarget()
+            local dName, dDoor = parseWorldTarget(Pabrik.DropBlockWorld ~= "" and Pabrik.DropBlockWorld or Pabrik.DropWorld)
+            local dx = Pabrik.DropBlockX >= 0 and Pabrik.DropBlockX or Pabrik.DropX
+            local dy = Pabrik.DropBlockY >= 0 and Pabrik.DropBlockY or Pabrik.DropY
+            if tName == dName and tDoor == dDoor and Pabrik.TakeX == dx and Pabrik.TakeY == dy then
+                return false
+            end
+        end
+        return true
+    end
+    if not Pabrik.DropBlock and (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "") then
+        return true
+    end
+    return false
+end
+
 -- 1 langkah pabrik. o = { seed, block, drop, breakMode, whole, exclude, live, phase }
 -- Hasil: "drop" | "work" | "take" | "move" | "wait" | "break" | "next" | "idle" (+ detik ke pohon siap)
 local function pabrikStep(o)
     if not o.live() or not alive() then return "wait" end
     local seeds, blocks = invCount(o.seed), invCount(o.block)
+    if blocks <= 0 then Pabrik.PendingBreak = false end
     o.phase = o.phase or "panen"
     Pabrik.Phase = PHASE_NAME[o.phase]
     -- drop seed lebihan (kapan saja)
@@ -8785,8 +8813,8 @@ local function pabrikStep(o)
         pabrikDrop(o.seed, seeds - Pabrik.Keep)
         return "drop"
     end
-    -- drop block lebihan (kapan saja)
-    if o.drop and Pabrik.DropBlock and Pabrik.blockDropPointSet() and not Pabrik.DropActive
+    -- drop block lebihan (JANGAN jalan jika block baru saja diambil oleh Ambil Block untuk di-break!)
+    if o.drop and Pabrik.DropBlock and not Pabrik.PendingBreak and Pabrik.blockDropPointSet() and not Pabrik.DropActive
         and blocks >= Pabrik.DropBlockAt and blocks > Pabrik.KeepBlock
         and os.clock() >= (Pabrik.DropBlockOffUntil or 0) then
         pabrikDropBlock(o.block, blocks - Pabrik.KeepBlock)
@@ -8830,11 +8858,8 @@ local function pabrikStep(o)
             waitAuto(200)
             return "wait"
         end
-        local hasBlockSource = Pabrik.takePointSet()
-            or (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
-        if invCount(o.block) <= 0 and o.breakMode == "always" and Pabrik.AutoTake
-            and hasBlockSource and not Pabrik.DropActive
-            and os.clock() >= (Pabrik.TakeOffUntil or 0) then
+        if invCount(o.block) <= 0 and o.breakMode == "always"
+            and canAutoTakeBlock() and not Pabrik.DropActive then
             pabrikTake(o.block)
             return "take"
         end
@@ -8853,23 +8878,23 @@ local function pabrikStep(o)
         if want and breakReady() then
             local ok, why = pabrikBreak(o)
             if ok then
+                local remBlocks = invCount(o.block)
+                if remBlocks <= 0 then Pabrik.PendingBreak = false end
                 if why == "harvest" then
                     o.phase = "panen"
                     return "next"
                 end
                 -- Jika masih ada block di tas atau di tempat ambil/drop block, selesaikan block dulu sebelum tanam
-                local remBlocks = invCount(o.block)
-                local hasBlockSource = Pabrik.AutoTake and (Pabrik.takePointSet()
-                    or Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
-                    and os.clock() >= (Pabrik.TakeOffUntil or 0)
-                if Pabrik.BlockFirst and o.breakMode == "always" and invCount(o.seed) < CAP and (remBlocks > 0 or hasBlockSource) then
-                    o.phase = "ambil"
+                if Pabrik.BlockFirst and o.breakMode == "always" and invCount(o.seed) < CAP
+                    and (remBlocks > 0 or canAutoTakeBlock()) then
+                    o.phase = remBlocks > 0 and "break" or "ambil"
                     return "break"
                 end
                 o.phase = "tanam"
                 return "break"
             end
         end
+        Pabrik.PendingBreak = false
         o.phase = "tanam"
         return "next"
     end
@@ -8877,10 +8902,11 @@ local function pabrikStep(o)
     if o.phase == "tanam" then
         -- Jangan jalan tanam seed jika masih ada block di inventory atau di tempat ambil/drop block
         if Pabrik.BlockFirst and o.breakMode == "always" and seeds < CAP and breakReady() then
-            local hasBlockSource = Pabrik.AutoTake and (Pabrik.takePointSet()
-                or Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
-                and os.clock() >= (Pabrik.TakeOffUntil or 0)
-            if blocks > 0 or hasBlockSource then
+            if blocks > 0 then
+                o.plantMoved = nil
+                o.phase = "break"
+                return "next"
+            elseif canAutoTakeBlock() then
                 o.plantMoved = nil
                 o.phase = "ambil"
                 return "next"
@@ -8950,7 +8976,9 @@ end
 
 local function pabrikLoop(runId)
     local function live() return Pabrik.Running and alive() and Pabrik.RunId == runId end
-    local o = { seed = Pabrik.SeedId, block = Pabrik.BlockId, drop = true, breakMode = "always", live = live }
+    local startPhase = Pabrik.StartPhase
+    Pabrik.StartPhase = nil
+    local o = { seed = Pabrik.SeedId, block = Pabrik.BlockId, drop = true, breakMode = "always", live = live, phase = startPhase }
     while live() do
         task.wait()
         o.whole = Pabrik.WholeWorld
