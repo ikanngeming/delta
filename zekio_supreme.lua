@@ -5807,7 +5807,7 @@ function Auto.findTreesStruct()
     local w = Refs.World
     if not w or not getUpvalues then return false end
     local roots = {}
-    for _, name in ipairs({ "tileChanged", "treeChanged", "setTree" }) do
+    for _, name in ipairs({ "treeFruit", "treeLook", "treeNear", "tileChanged", "treeChanged", "setTree" }) do
         local f = rawget(w, name)
         if type(f) == "function" then roots[#roots + 1] = f end
     end
@@ -5840,19 +5840,22 @@ function Auto.findTreesStruct()
                 end
             end
         end
-        -- cadangan: tabel milik tileChanged yang isinya jelas data pohon
+        -- cadangan: tabel milik tileChanged / treeFruit / treeLook yang isinya jelas data pohon
         for t in pairs(tset) do
-            if next(t) ~= nil and Auto.treeTableOk(t) and Auto.treeShape(t) == "idx" then
-                Refs.Trees, Refs.TreeMode, Refs.TreeP = t, "idx", "p"
-                return true
+            if next(t) ~= nil then
+                local mode, pk = Auto.treeShape(t)
+                if mode then
+                    Refs.Trees, Refs.TreeMode, Refs.TreeP, Refs.TreesWorld = t, mode, pk or "p", w
+                    return true
+                end
             end
         end
     end
     return false
 end
 
--- Data pohon di tile (x,y): { p = waktu tanam (waktu server), s = sudah di-splice }.
--- Bentuk tabel bisa beda tergantung versi game (lihat Auto.findTreesDeep).
+-- Data pohon di tile (x,y): { p = waktu tanam (waktu server), s = sudah di-splice, ripe = siap panen }.
+-- Mendukung format langsung { p, f } maupun format visual { ripe, tree = { p, f }, id }.
 function Auto.treeEntry(x, y)
     local t, w = Refs.Trees, Refs.World
     if not t or not w then return nil end
@@ -5868,8 +5871,20 @@ function Auto.treeEntry(x, y)
     end
     if type(e) == "number" then return { p = e } end
     if type(e) ~= "table" then return nil end
+    local inner = rawget(e, "tree")
+    if type(inner) == "table" then
+        return {
+            p = rawget(inner, "p"),
+            f = rawget(inner, "f"),
+            s = rawget(inner, "s"),
+            ripe = rawget(e, "ripe"),
+            ready = rawget(e, "ready"),
+        }
+    end
     local pk = Refs.TreeP or "p"
-    if pk ~= "p" then return { p = rawget(e, pk), s = rawget(e, "s") } end
+    if pk ~= "p" then
+        return { p = rawget(e, pk), s = rawget(e, "s"), ripe = rawget(e, "ripe"), ready = rawget(e, "ready") }
+    end
     return e
 end
 
@@ -5886,6 +5901,14 @@ function Auto.treeShape(t)
             return (math.abs(v - st) < 86400 * 3650) and "#" or nil
         end
         if type(e) ~= "table" then return nil end
+        local inner = rawget(e, "tree")
+        if type(inner) == "table" then
+            local tp = rawget(inner, "p")
+            if type(tp) == "number" then
+                local v = tp > 1e12 and (tp / 1000) or tp
+                if math.abs(v - st) < 86400 * 3650 then return "p" end
+            end
+        end
         local pv = rawget(e, "p")
         if type(pv) == "number" then
             local v = pv > 1e12 and (pv / 1000) or pv
@@ -6001,6 +6024,33 @@ function Auto.findTreesDeep()
                 elseif type(u) == "function" then
                     addFn(u)
                 end
+            end
+        end
+    end
+    -- 4) cadangan terakhir: scan tabel pohon langsung di getgc(true)
+    if type(getgc) == "function" then
+        local okGC, objs = pcall(getgc, true)
+        if okGC and type(objs) == "table" then
+            local fallbackT, fallbackM, fallbackP
+            for _, v in ipairs(objs) do
+                if type(v) == "table" and not seenT[v] and v ~= w and rawget(v, "fg") == nil then
+                    seenT[v] = true
+                    local mode, pk = Auto.treeShape(v)
+                    if mode then
+                        -- Prioritaskan tabel data murni { p, f } daripada tabel visual { tree = { p, f }, ripe }
+                        local _, sample = next(v)
+                        if type(sample) == "table" and type(rawget(sample, "p")) == "number" then
+                            Refs.Trees, Refs.TreeMode, Refs.TreeP, Refs.TreesWorld = v, mode, pk or "p", w
+                            return true
+                        elseif not fallbackT then
+                            fallbackT, fallbackM, fallbackP = v, mode, pk or "p"
+                        end
+                    end
+                end
+            end
+            if fallbackT then
+                Refs.Trees, Refs.TreeMode, Refs.TreeP, Refs.TreesWorld = fallbackT, fallbackM, fallbackP, w
+                return true
             end
         end
     end
