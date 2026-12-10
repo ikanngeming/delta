@@ -2606,13 +2606,14 @@ end
 local TakeDropRemote = WorldRemotes:FindFirstChild("TakeDrop") -- game lama saja
 
 -- Fungsi tangan game dipanggil dari fungsi gambar yang terhubung ke RenderStepped:
--- periksa upvalue hingga 3 tingkat, juga cek Refs.Punch/SetTile & tabel aksi di getgc().
+-- RINGAN (<1ms, tanpa getgc) supaya tidak pernah membuat FPS drop.
 function Anim.findFast()
     if (Anim.fn and Anim.idx and Anim.set) or Anim.actionTbl then return true end
-    local seen = {}
+    local seen, visited = {}, 0
     local function scanFn(fn, depth)
-        if type(fn) ~= "function" or seen[fn] or depth > 3 then return false end
+        if type(fn) ~= "function" or seen[fn] or depth > 2 or visited >= 40 then return false end
         seen[fn] = true
+        visited += 1
         if Anim.isArmFn(fn) then
             Refs.Arm = fn
             if Anim.bind(fn, false) then return true end
@@ -2635,7 +2636,7 @@ function Anim.findFast()
     if Refs.Punch and scanFn(Refs.Punch, 0) then return true end
     if Refs.SetTile and scanFn(Refs.SetTile, 0) then return true end
     if getconnections then
-        for _, name in ipairs({ "RenderStepped", "Heartbeat", "PreRender", "Stepped" }) do
+        for _, name in ipairs({ "RenderStepped", "PreRender" }) do
             local okS, sig = pcall(function() return RunService[name] end)
             if okS and sig then
                 local ok, conns = pcall(getconnections, sig)
@@ -2645,22 +2646,6 @@ function Anim.findFast()
                         if okf and type(fn) == "function" and scanFn(fn, 0) then
                             return true
                         end
-                    end
-                end
-            end
-        end
-    end
-    if type(getgc) == "function" then
-        local okGC, objs = pcall(getgc, false)
-        if okGC and type(objs) == "table" then
-            for _, v in ipairs(objs) do
-                if type(v) == "function" and isGameFn(v) then
-                    if Anim.isArmFn(v) then
-                        Refs.Arm = v
-                        if Anim.bind(v, false) then return true end
-                    elseif Anim.bind(v, true) then
-                        Refs.Arm = v
-                        return true
                     end
                 end
             end
@@ -4431,7 +4416,7 @@ function Anim.swing(x, y, kind)
     if not ((Anim.fn and Anim.idx and Anim.set) or Anim.actionTbl) then
         local now = os.clock()
         if now >= (Anim.nextTry or 0) then
-            Anim.nextTry = now + 5
+            Anim.nextTry = now + 30
             pcall(Anim.findFast)
         end
         if not ((Anim.fn and Anim.idx and Anim.set) or Anim.actionTbl) then return end
@@ -5795,7 +5780,7 @@ local function ensureTreeRefs(force)
         return Refs.Trees ~= nil and Refs.TreesWorld == w
     end
     Auto.treeScanWorld = w
-    Auto.nextTreeScan = now + 10
+    Auto.nextTreeScan = now + 20
     return findTreeRefs()
 end
 
@@ -6025,14 +6010,15 @@ function Auto.findTreesDeep()
             end
         end
     end
-    -- 3) telusuri upvalue (maks 1500 fungsi)
+    -- 3) telusuri upvalue (maks 400 fungsi, yield berkala agar FPS tidak drop)
     local i = 1
-    while i <= #queue and nF < 1500 do
+    while i <= #queue and nF < 400 do
         local fn = queue[i]
         i += 1
         if not seenF[fn] then
             seenF[fn] = true
             nF += 1
+            if nF % 80 == 0 then task.wait() end
             for _, u in pairs(getUpvalues(fn)) do
                 if type(u) == "table" then
                     if tryTable(u) then return true end
@@ -6042,23 +6028,27 @@ function Auto.findTreesDeep()
             end
         end
     end
-    -- 4) cadangan terakhir: scan tabel pohon langsung di getgc(true)
+    -- 4) cadangan terakhir: scan cepat tabel pohon di getgc(true) dengan pre-filter O(1) + yield
     if type(getgc) == "function" then
         local okGC, objs = pcall(getgc, true)
         if okGC and type(objs) == "table" then
+            local limit = (w.w or 100) * (w.h or 60)
             local fallbackT, fallbackM, fallbackP
-            for _, v in ipairs(objs) do
+            for idx, v in ipairs(objs) do
+                if idx % 4000 == 0 then task.wait() end
                 if type(v) == "table" and not seenT[v] and v ~= w and rawget(v, "fg") == nil then
-                    seenT[v] = true
-                    local mode, pk = Auto.treeShape(v)
-                    if mode then
-                        -- Prioritaskan tabel data murni { p, f } daripada tabel visual { tree = { p, f }, ripe }
-                        local _, sample = next(v)
-                        if type(sample) == "table" and type(rawget(sample, "p")) == "number" then
-                            Refs.Trees, Refs.TreeMode, Refs.TreeP, Refs.TreesWorld = v, mode, pk or "p", w
-                            return true
-                        elseif not fallbackT then
-                            fallbackT, fallbackM, fallbackP = v, mode, pk or "p"
+                    local k, sample = next(v)
+                    if type(k) == "number" and k >= 0 and k < limit and type(sample) == "table"
+                        and (type(rawget(sample, "p")) == "number" or type(rawget(sample, "tree")) == "table") then
+                        seenT[v] = true
+                        local mode, pk = Auto.treeShape(v)
+                        if mode then
+                            if type(rawget(sample, "p")) == "number" then
+                                Refs.Trees, Refs.TreeMode, Refs.TreeP, Refs.TreesWorld = v, mode, pk or "p", w
+                                return true
+                            elseif not fallbackT then
+                                fallbackT, fallbackM, fallbackP = v, mode, pk or "p"
+                            end
                         end
                     end
                 end
