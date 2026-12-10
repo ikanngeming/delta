@@ -8420,6 +8420,7 @@ local function pabrikTakeSeed(seedId)
                 Pabrik.DropSource = nil
                 Pabrik.Traveling = false
                 if (got or 0) > 0 and invCount(seedId) > 0 then
+                    Pabrik.PendingPlant = true
                     Pabrik.StartPhase = "tanam"
                 end
                 restoreCollectAfterTrip()
@@ -8822,9 +8823,10 @@ local function pabrikStep(o)
     local seeds, blocks = invCount(o.seed), invCount(o.block)
     if blocks <= 0 then Pabrik.PendingBreak = false end
     o.phase = o.phase or "panen"
+    if seeds <= 0 or o.phase ~= "tanam" then Pabrik.PendingPlant = false end
     Pabrik.Phase = PHASE_NAME[o.phase]
-    -- drop seed lebihan (kapan saja)
-    if o.drop and Pabrik.Drop and Pabrik.pointSet() and not Pabrik.DropActive
+    -- drop seed lebihan (JANGAN jalan jika seed baru saja diambil dari Titik Drop Seed untuk ditanam!)
+    if o.drop and Pabrik.Drop and not Pabrik.PendingPlant and Pabrik.pointSet() and not Pabrik.DropActive
         and seeds >= Pabrik.DropAt and seeds > Pabrik.Keep
         and os.clock() >= (Pabrik.DropOffUntil or 0) then
         pabrikDrop(o.seed, seeds - Pabrik.Keep)
@@ -8951,6 +8953,7 @@ local function pabrikStep(o)
             if r ~= "idle" then return r end
         end
         o.plantMoved = nil
+        Pabrik.PendingPlant = false
         o.plantAt = os.clock()
         o.takeCheckAt = os.clock() + 1
         o.phase = "tunggu"
@@ -14516,13 +14519,16 @@ do (function()
                         Pabrik.BreakWorld ~= "" and (Pabrik.BreakWorld .. " ") or "",
                         Pabrik.BreakX >= 0 and ("(" .. Pabrik.BreakX .. "," .. Pabrik.BreakY .. ")") or "belum diatur",
                         countKeys(Pabrik.Tiles)),
-                    ("Drop S : %s | sisakan %d, drop >= %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.Keep, Pabrik.DropAt),
+                    ("Seed   : %s | drop %s | ambil %s"):format(
+                        dropAt,
+                        Pabrik.Drop and (">=" .. Pabrik.DropAt .. " sisa " .. Pabrik.Keep) or "mati",
+                        Pabrik.AutoTakeSeed and "ON" or "mati"),
                     ("Block  : %s | drop %s | ambil %s"):format(
                         (Pabrik.TakeWorld ~= "" and Pabrik.TakeWorld or "world ini")
                             .. (Pabrik.TakeX >= 0 and (" (" .. Pabrik.TakeX .. "," .. Pabrik.TakeY .. ")") or ""),
                         Pabrik.DropBlock and (">=" .. Pabrik.DropBlockAt) or "mati",
                         Pabrik.AutoTake and "ON" or "mati"),
-                    "Pola   : panen -> habiskan semua block -> tanam semua seed -> tunggu",
+                    "Pola   : panen -> ambil/break block (+drop seed) -> ambil/tanam seed -> tunggu",
                     ("Hasil  : panen %d | tanam %d | drop seed %d | drop block %d | ambil %d"):format(Pabrik.Harvested,
                         Pabrik.Planted, Pabrik.Dropped, Pabrik.DroppedBlock or 0, (Pabrik.BlocksTaken or 0) + (Pabrik.AutoTaken or 0)),
                     "Panen  : " .. Pabrik.harvestStatus(),
@@ -15015,7 +15021,7 @@ do (function()
         UI.DropPointStatus = DTab:Paragraph({ Title = "Titik Drop", Desc = "-" })
     end)
 
-    local dBox = box(DTab, "Atur titik drop", true)
+    local dBox = box(DTab, "Titik Seed (Drop Seed & Ambil Seed)", true)
 
     safe(function()
         UI.DropWorldInput = dBox:Input({
@@ -15074,7 +15080,7 @@ do (function()
         })
     end)
 
-    local tBox = box(DTab, "Auto ambil block (jika habis)", true)
+    local tBox = box(DTab, "Titik Block (Drop Block & Ambil Block)", true)
 
     safe(function()
         tBox:Toggle({
