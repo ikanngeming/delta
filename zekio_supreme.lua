@@ -583,7 +583,10 @@ local Pabrik = {
     BlockId = nil,
     WholeWorld = false,  -- tanam & panen di seluruh world (bukan hanya lahan)
     Tiles = {},          -- tile break, relatif ke posisi break ("dx,dy")
+    BreakWorld = "",     -- "" = world tanam | "WORLD" | "WORLD:ID" (break beda world)
     BreakX = -1, BreakY = -1,
+    PlantX = -1, PlantY = -1, -- titik mulai tanam (-1 = bebas)
+    PlantDir = "Kanan",  -- "Kanan" (tanam x >= PlantX) | "Kiri" (tanam x <= PlantX)
     BreakSec = 60,       -- lama 1 sesi break sebelum cek pohon lagi
     Drop = true,
     Keep = 50,           -- seed yang disisakan untuk ditanam lagi
@@ -1604,7 +1607,8 @@ Config.add("Lahan", Land, { "X0", "X1", "Y0" })
 Config.add("Bangun", Build, { "BlockId", "ThenPabrik", "BreakX", "BreakY", "Tiles" })
 Config.add("Vending", Vend, { "Mode", "Point", "Items", "DropX", "DropY" })
 Config.add("Pabrik", Pabrik, {
-    "SeedId", "WholeWorld", "Tiles", "BreakX", "BreakY",
+    "SeedId", "WholeWorld", "Tiles", "BreakWorld", "BreakX", "BreakY",
+    "PlantX", "PlantY", "PlantDir",
     "Drop", "Keep", "DropAt", "DropWorld", "DropX", "DropY", "DropDir",
     "AutoTake", "TakeWorld", "TakeX", "TakeY",
 })
@@ -6387,7 +6391,8 @@ local function farmerWorkInReach(s)
                                 skipTile(FC.skip, idx, 120)
                             end
                         end
-                    elseif doPlant and id == 0 and fcPlantOk(idx) and (not FC.row or FC.row.y == ty)
+                    elseif doPlant and id == 0 and fcPlantOk(idx) and (not FC.area or FC.area(tx, ty))
+                        and (not FC.row or FC.row.y == ty)
                         and plantSpotOk(tx, ty, FC.seed) then
                         plant[#plant + 1] = { x = tx, y = ty, idx = idx }
                     end
@@ -6399,11 +6404,18 @@ local function farmerWorkInReach(s)
         if a.x ~= b.x then return a.x < b.x end
         return a.y < b.y
     end
+    local function byPlantX(a, b)
+        if a.x ~= b.x then
+            if FC.plantDir == "Kiri" then return a.x > b.x end
+            return a.x < b.x
+        end
+        return a.y < b.y
+    end
     table.sort(harvest, function(a, b)
         if a.readyAt ~= b.readyAt then return a.readyAt < b.readyAt end
         return byX(a, b)
     end)
-    table.sort(plant, byX)
+    table.sort(plant, byPlantX)
 
     local done, got = 0, 0
     for _, t in ipairs(harvest) do
@@ -6504,7 +6516,7 @@ local function farmerScan(px, py, maxN, filter)
             elseif doPlant then
                 local b = below and below[x] or 0
                 local idx = y * W + x
-                if b ~= 0 and fcPlantOk(idx) and not skipped(FC.skip, idx, now) then
+                if b ~= 0 and fcPlantOk(idx) and (not FC.area or FC.area(x, y)) and not skipped(FC.skip, idx, now) then
                     if not filter or filter[idx] then
                         local r = rows[y]
                         if not r then
@@ -6525,11 +6537,12 @@ local function farmerScan(px, py, maxN, filter)
     end
     if #best > 0 or not doPlant then return best, nextReady end
 
-    -- tanam rapi: baris yang sedang dikerjakan dulu, lalu baris terdekat
+    -- tanam rapi: baris yang sedang dikerjakan dulu, lalu baris terdekat (atau dari titik mulai tanam)
     local lock = FC.row and FC.row.y
+    local refY = FC.plantStartY or py
     local order = {}
     for y in pairs(rows) do order[#order + 1] = y end
-    local function rowKey(y) return (y == lock) and -1 or math.abs(y - py) end
+    local function rowKey(y) return (y == lock) and -1 or math.abs(y - refY) end
     table.sort(order, function(a, b)
         local ka, kb = rowKey(a), rowKey(b)
         if ka ~= kb then return ka < kb end
@@ -6537,7 +6550,11 @@ local function farmerScan(px, py, maxN, filter)
     end)
     for _, y in ipairs(order) do
         local list = rows[y]
-        table.sort(list, function(a, b) return a.x < b.x end) -- dari kiri ke kanan
+        if FC.plantDir == "Kiri" then
+            table.sort(list, function(a, b) return a.x > b.x end) -- dari kanan ke kiri
+        else
+            table.sort(list, function(a, b) return a.x < b.x end) -- dari kiri ke kanan
+        end
         for _, t in ipairs(list) do
             if plantSpotOk(t.x, t.y, FC.seed) then
                 if FC.row then FC.row.y = y end
@@ -7410,11 +7427,61 @@ end
 local BOOT_SEEDS = 10 -- (mode produksi) cukup seed segini untuk mulai tanam
 local CAP = 190       -- batas aman jumlah item (maksimal 200 per item)
 
+local parseWorldTarget, goWorld
+
+-- Daftar tile yang TIDAK BOLEH ditanami pohon (posisi & grid break Pabrik / Auto Farm)
+local function buildPlantExclude(baseExclude)
+    local w = Refs.World
+    local ex = {}
+    if type(baseExclude) == "table" then
+        for k, v in pairs(baseExclude) do ex[k] = v end
+    end
+    if not w then return ex end
+    local W, H = w.w, w.h
+    local here = Guard.worldName()
+    local function mark(x, y)
+        if x >= 0 and y >= 0 and x < W and y < H then
+            ex[y * W + x] = true
+        end
+    end
+    -- Lindungi area break Pabrik jika di world yang sama
+    local bName = parseWorldTarget and parseWorldTarget(Pabrik.BreakWorld) or ""
+    if Pabrik.BreakX >= 0 and (bName == "" or bName == here) then
+        mark(Pabrik.BreakX, Pabrik.BreakY)
+        for key in pairs(Pabrik.Tiles or {}) do
+            local dx, dy = string.match(key, "^(-?%d+),(-?%d+)$")
+            if dx and dy then mark(Pabrik.BreakX + tonumber(dx), Pabrik.BreakY + tonumber(dy)) end
+        end
+    end
+    -- Lindungi juga posisi & grid Auto Farm jika di world yang sama
+    if State.FarmX >= 0 and (State.FarmWorld == "" or string.upper(State.FarmWorld) == string.upper(here)) then
+        mark(State.FarmX, State.FarmY)
+        for key in pairs(State.Offsets or {}) do
+            local dx, dy = string.match(key, "^(-?%d+),(-?%d+)$")
+            if dx and dy then mark(State.FarmX + tonumber(dx), State.FarmY + tonumber(dy)) end
+        end
+    end
+    return ex
+end
+
 local function pabrikCfg(o, harvest, plant)
     local plantSet, area = nil, nil
     if not o.whole then
         plantSet = landPlantSet()
-        area = inLandRect
+    end
+    local hasStart = Pabrik.PlantX >= 0
+    if not o.whole or hasStart then
+        area = function(x, y)
+            if not o.whole and not inLandRect(x, y) then return false end
+            if hasStart then
+                if Pabrik.PlantDir == "Kiri" then
+                    if x > Pabrik.PlantX then return false end
+                else
+                    if x < Pabrik.PlantX then return false end
+                end
+            end
+            return true
+        end
     end
     return {
         run = o.live,
@@ -7427,7 +7494,9 @@ local function pabrikCfg(o, harvest, plant)
         pms = Farmer.PlantMs,
         area = area,
         plantSet = plantSet,
-        exclude = o.exclude,
+        exclude = buildPlantExclude(o.exclude),
+        plantDir = Pabrik.PlantDir,
+        plantStartY = Pabrik.PlantY >= 0 and Pabrik.PlantY or nil,
         row = Pabrik.Row,
         collect = not harvest, -- panen dahulu; perjalanan ambil block punya fase sendiri
         status = function(t) Pabrik.Status = t end,
@@ -7440,7 +7509,7 @@ end
 -- Baca pohon aktual setiap 250 ms. Countdown hanya untuk status, bukan
 -- alasan menahan panen sampai satu sesi break / tanam habis.
 function Pabrik.wantHarvest(o)
-    if not o.live() or not alive() or Pabrik.Traveling then return false end
+    if not o.live() or not alive() or Pabrik.Traveling or o.inBreakWorld then return false end
     if invCount(o.block) >= 195 and invCount(o.seed) >= 198 then return false end
     local now, w = os.clock(), Refs.World
     if not w then return false end
@@ -7541,27 +7610,71 @@ function Pabrik.takeBlocks(o)
     return "waiting"
 end
 
--- Break block di posisi pabrik (pakai Auto Farm dengan tile & block pabrik)
+-- Break block di posisi pabrik (mendukung break di world yang sama maupun beda world)
 local function pabrikBreak(o)
     if Pabrik.wantHarvest(o) then return true, "harvest" end
     if os.clock() < (Pabrik.BreakFailUntil or 0) then return false end
-    local s = playerState()
-    if not s then return false end
-    local hx, hy = startNode(s)
-    if hx ~= Pabrik.BreakX or hy ~= Pabrik.BreakY then
-        Pabrik.Status = ("Jalan ke posisi break (%d,%d)"):format(Pabrik.BreakX, Pabrik.BreakY)
-        if not walkTo(Pabrik.BreakX, Pabrik.BreakY, 45, function()
-            return not o.live() or Pabrik.wantHarvest(o)
-        end) then
-            if Pabrik.wantHarvest(o) then return true, "harvest" end
-            if not o.live() then return false end
-            Pabrik.Status = "Gagal jalan ke posisi break, dicoba lagi nanti"
+    local home = (Pabrik.Home ~= "" and Pabrik.Home) or Guard.worldName()
+    local bName, bDoor = parseWorldTarget(Pabrik.BreakWorld)
+    local targetWorld = (bName ~= "" and bName) or home
+    local diffWorld = (targetWorld ~= home) or (bDoor ~= nil)
+
+    if diffWorld then
+        Pabrik.Traveling = true
+        Pabrik.Status = "Pergi ke " .. targetWorld .. (bDoor and (":" .. bDoor) or "") .. " untuk break"
+        local okw, err = goWorld(targetWorld, bDoor, o.live)
+        Pabrik.Traveling = false
+        if not okw then
+            Pabrik.Status = "Gagal masuk world break " .. targetWorld .. " (" .. tostring(err) .. ")"
             Pabrik.BreakFailUntil = os.clock() + 30
             return false
         end
+        o.inBreakWorld = true
+    end
+
+    local function returnHomeIfNeeded()
+        o.inBreakWorld = false
+        if (diffWorld or (home ~= "" and Guard.worldName() ~= home)) and home ~= "" and o.live() then
+            Pabrik.Traveling = true
+            Pabrik.Status = "Pulang ke world tanam " .. home
+            local okh = goWorld(home, nil, o.live)
+            if not okh and o.live() then
+                task.wait(5)
+                okh = goWorld(home, nil, o.live)
+            end
+            Pabrik.Traveling = false
+            if not okh then
+                if Pabrik.stop then Pabrik.stop("Gagal pulang ke world tanam " .. home) end
+                return false
+            end
+            ensureTreeRefs(false)
+        end
+        return true
+    end
+
+    local s = playerState()
+    if not s then
+        returnHomeIfNeeded()
+        return false
+    end
+    if Pabrik.BreakX >= 0 then
+        local hx, hy = startNode(s)
+        if hx ~= Pabrik.BreakX or hy ~= Pabrik.BreakY then
+            Pabrik.Status = ("Jalan ke posisi break (%d,%d)"):format(Pabrik.BreakX, Pabrik.BreakY)
+            if not walkTo(Pabrik.BreakX, Pabrik.BreakY, 45, function()
+                return not o.live() or (not diffWorld and Pabrik.wantHarvest(o))
+            end) then
+                if not diffWorld and Pabrik.wantHarvest(o) then return true, "harvest" end
+                if not o.live() then return false end
+                Pabrik.Status = "Gagal jalan ke posisi break, dicoba lagi nanti"
+                Pabrik.BreakFailUntil = os.clock() + 30
+                returnHomeIfNeeded()
+                return false
+            end
+        end
     end
     if not o.live() then return false end
-    if Pabrik.wantHarvest(o) then return true, "harvest" end
+    if not diffWorld and Pabrik.wantHarvest(o) then return true, "harvest" end
     State.Override = { offsets = Pabrik.Tiles, block = o.block, mode = "Place + Break" }
     State.Quiet = true
     State.WaitingDrops, State.WorkReason = nil, nil
@@ -7580,7 +7693,7 @@ local function pabrikBreak(o)
             local sd = invCount(o.seed)
             local acts = State.Placed + State.Broken
             if acts ~= lastActs then lastActs, lastActAt = acts, os.clock() end
-            if Pabrik.wantHarvest(o) then
+            if not diffWorld and Pabrik.wantHarvest(o) then
                 harvestInterrupt = true
                 Pabrik.Status = "Pohon siap, jeda break lalu panen"
                 State.Running = false
@@ -7595,7 +7708,7 @@ local function pabrikBreak(o)
         end
     end)
     Pabrik.CollectReason = nil
-    Pabrik.Status = "Break " .. itemName(o.block) .. " di posisi pabrik"
+    Pabrik.Status = "Break " .. itemName(o.block) .. (diffWorld and (" di " .. targetWorld) or " di posisi pabrik")
     local ok, e = pcall(farmLoop, id)
     if not ok then warn("[Zekio supreme] Pabrik break error: " .. tostring(e)) end
     State.Running = false
@@ -7606,11 +7719,12 @@ local function pabrikBreak(o)
         Pabrik.BreakFailUntil = os.clock() + (Pabrik.CollectReason and 2 or 60)
         Pabrik.Status = Pabrik.CollectReason or "Sesi break tanpa aksi: cek posisi & tile break (dicoba lagi 1 menit)"
     end
+    if not returnHomeIfNeeded() then return false end
     return true, harvestInterrupt and "harvest" or nil
 end
 
 -- "WORLD" / "WORLD:ID" / ":ID" -> nama world, id pintu
-local function parseWorldTarget(raw)
+parseWorldTarget = function(raw)
     raw = tostring(raw or ""):gsub("%s", "")
     local name, door = string.match(raw, "^([^:]*):(.+)$")
     if not name then name = raw end
@@ -7628,7 +7742,7 @@ local function parseTakeTarget()
 end
 
 -- Pindah world (lewat menu game), bisa langsung ke pintu tertentu
-local function goWorld(name, door, live)
+goWorld = function(name, door, live)
     if live and not live() then return false, "Perjalanan dibatalkan" end
     if Guard.worldName() ~= "" then
         Guard.leaveWorld()
@@ -8425,7 +8539,11 @@ end)
 local PHASE_NAME = { panen = "PANEN", ambil = "AMBIL BLOCK", tanam = "TANAM", ["break"] = "BREAK", tunggu = "TUNGGU" }
 
 local function breakReady()
-    return Pabrik.BreakX >= 0 and next(Pabrik.Tiles) ~= nil and os.clock() >= (Pabrik.BreakFailUntil or 0)
+    if next(Pabrik.Tiles) == nil or os.clock() < (Pabrik.BreakFailUntil or 0) then return false end
+    if Pabrik.BreakX >= 0 then return true end
+    local bName, bDoor = parseWorldTarget(Pabrik.BreakWorld)
+    local home = (Pabrik.Home ~= "" and Pabrik.Home) or Guard.worldName()
+    return bDoor ~= nil or (bName ~= "" and bName ~= home)
 end
 
 -- 1 langkah pabrik. o = { seed, block, drop, breakMode, whole, exclude, live, phase }
@@ -8515,11 +8633,22 @@ local function pabrikStep(o)
 
     if o.phase == "tanam" then
         if seeds > 0 then
+            if Pabrik.PlantX >= 0 and not o.plantMoved then
+                o.plantMoved = true
+                if not atTile(Pabrik.PlantX, Pabrik.PlantY) then
+                    Pabrik.Status = ("Jalan ke posisi mulai tanam (%d,%d)"):format(Pabrik.PlantX, Pabrik.PlantY)
+                    walkTo(Pabrik.PlantX, Pabrik.PlantY, 45, function()
+                        return not o.live() or Pabrik.wantHarvest(o)
+                    end)
+                    if Pabrik.wantHarvest(o) then o.plantMoved = nil; o.phase = "panen"; return "next" end
+                end
+            end
             FC = pabrikCfg(o, false, true)
             local r = fieldStep()
-            if r == "harvest" then o.phase = "panen"; return "next" end
+            if r == "harvest" then o.plantMoved = nil; o.phase = "panen"; return "next" end
             if r ~= "idle" then return r end
         end
+        o.plantMoved = nil
         o.plantAt = os.clock()
         o.takeCheckAt = os.clock() + 1
         o.phase = "tunggu"
@@ -13867,6 +13996,7 @@ do (function()
     end)
 
     local pCtl = box(PTab, "Kontrol", true)
+    local pPlant = box(PTab, "Mulai tanam & arah", true)
     local pBreak = box(PTab, "Posisi & tile break", true)
     local pDrop = box(PTab, "Drop seed", true)
 
@@ -13903,9 +14033,59 @@ do (function()
     end)
 
     safe(function()
+        pPlant:Button({
+            Title = "Pakai posisi sekarang untuk mulai tanam",
+            Desc = "Berdiri di batas mulai tanam, lalu tekan (sisi seberang arah tanam tidak akan ditanami)",
+            Callback = function()
+                local x, y = Auto.here()
+                if not x then
+                    notify("Pabrik", "Kamu belum masuk world", 3)
+                    return
+                end
+                Pabrik.PlantX, Pabrik.PlantY = x, y
+                notify("Pabrik", ("Mulai tanam (%d,%d) arah %s"):format(x, y, tostring(Pabrik.PlantDir)), 4)
+            end,
+        })
+    end)
+
+    safe(function()
+        pPlant:Button({
+            Title = "Hapus posisi mulai tanam",
+            Desc = "Tanam bebas (tetap melewati posisi & tile break)",
+            Callback = function()
+                Pabrik.PlantX, Pabrik.PlantY = -1, -1
+                notify("Pabrik", "Posisi mulai tanam dihapus", 3)
+            end,
+        })
+    end)
+
+    safe(function()
+        pPlant:Dropdown({
+            Title = "Arah mulai tanam",
+            Desc = "Kanan = tanam ke kanan dari titik mulai (kiri aman). Kiri = tanam ke kiri (kanan aman)",
+            Values = { "Kanan", "Kiri" },
+            Value = Pabrik.PlantDir,
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v == "Kanan" or v == "Kiri" then Pabrik.PlantDir = v end
+            end,
+        })
+    end)
+
+    safe(function()
+        UI.BreakWorldInput = pBreak:Input({
+            Title = "World break (opsional, beda world)",
+            Desc = "Kosong = break di world tanam ini | WORLD | WORLD:ID (masuk lewat pintu ID)",
+            Value = Pabrik.BreakWorld,
+            Placeholder = "BREAKWORLD:1",
+            Callback = function(t) Pabrik.BreakWorld = tostring(t or "") end,
+        })
+    end)
+
+    safe(function()
         pBreak:Button({
             Title = "Pakai posisi sekarang untuk break",
-            Desc = "Berdiri di tempat break, lalu tekan",
+            Desc = "Berdiri di tempat break (boleh di world berbeda), lalu tekan",
             Callback = function()
                 local x, y = Auto.here()
                 if not x then
@@ -13913,7 +14093,12 @@ do (function()
                     return
                 end
                 Pabrik.BreakX, Pabrik.BreakY = x, y
-                notify("Pabrik", ("Posisi break (%d,%d)"):format(x, y), 3)
+                if Pabrik.BreakWorld ~= "" and not string.find(Pabrik.BreakWorld, ":", 1, true) then
+                    Pabrik.BreakWorld = Guard.worldName()
+                    if UI.BreakWorldInput then pcall(function() UI.BreakWorldInput:Set(Pabrik.BreakWorld) end) end
+                end
+                notify("Pabrik", ("Posisi break (%d,%d)%s"):format(x, y,
+                    Pabrik.BreakWorld ~= "" and (" di " .. Pabrik.BreakWorld) or ""), 3)
             end,
         })
     end)
@@ -13969,8 +14154,13 @@ do (function()
                     "Status : " .. (Pabrik.Running and ("JALAN - fase " .. tostring(Pabrik.Phase or "-")) or "BERHENTI"),
                     ("Seed   : %s x%d | block %s x%d"):format(seed and itemName(seed) or "-", seed and invCount(seed) or 0,
                         block and itemName(block) or "-", block and invCount(block) or 0),
-                    ("Break  : %s | tile %d"):format(Pabrik.BreakX >= 0 and ("(" .. Pabrik.BreakX .. "," .. Pabrik.BreakY .. ")")
-                        or "belum diatur", countKeys(Pabrik.Tiles)),
+                    ("Tanam  : %s | arah %s"):format(
+                        Pabrik.PlantX >= 0 and ("(" .. Pabrik.PlantX .. "," .. Pabrik.PlantY .. ")") or "bebas",
+                        tostring(Pabrik.PlantDir or "Kanan")),
+                    ("Break  : %s%s | tile %d"):format(
+                        Pabrik.BreakWorld ~= "" and (Pabrik.BreakWorld .. " ") or "",
+                        Pabrik.BreakX >= 0 and ("(" .. Pabrik.BreakX .. "," .. Pabrik.BreakY .. ")") or "belum diatur",
+                        countKeys(Pabrik.Tiles)),
                     ("Drop   : %s | sisakan %d, drop saat >= %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.Keep, Pabrik.DropAt),
                     "Pola   : panen ready -> ambil block -> break -> tanam",
                     ("Hasil  : panen %d | ambil block %d | tanam %d | di-drop %d"):format(Pabrik.Harvested,
