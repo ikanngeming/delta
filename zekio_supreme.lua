@@ -8114,12 +8114,23 @@ function Pabrik.takePointSet()
     return name ~= "" and name ~= Guard.worldName()
 end
 
--- Perjalanan ambil block (dipakai Auto Farm & Pabrik saat block di inventory habis):
+-- Perjalanan ambil item (block atau seed):
 -- pergi ke titik ambil (bisa world lain / WORLD:ID / posisi XY / world ini),
--- pungut drop block sampai penuh atau habis, lalu pulang ke world asal.
-local function takeTrip(blockId, live, say)
+-- pungut drop item sampai penuh atau habis, lalu pulang ke world asal.
+-- targetOverride (opsional) = { world = "...", x = num, y = num, ignoreZone = bool }
+local function takeTrip(blockId, live, say, targetOverride)
     say = say or function() end
-    local name, door = parseTakeTarget()
+    local useCustom = type(targetOverride) == "table"
+    local name, door, tx, ty, ignoreZone
+    if useCustom then
+        name, door = parseWorldTarget(targetOverride.world)
+        tx, ty = targetOverride.x or -1, targetOverride.y or -1
+        ignoreZone = targetOverride.ignoreZone == true
+    else
+        name, door = parseTakeTarget()
+        tx, ty = Pabrik.TakeX, Pabrik.TakeY
+        ignoreZone = false
+    end
     local home = Guard.worldName()
     if name == "" then name = home end
 
@@ -8129,7 +8140,7 @@ local function takeTrip(blockId, live, say)
     if not live() or (Drops.Pool and Drops.Pool.busy > 0) then
         Pabrik.Traveling = false
         autoEnd()
-        return false, 0, "Collect belum selesai / sesi dihentikan; ambil block ditunda"
+        return false, 0, "Collect belum selesai / sesi dihentikan; ambil item ditunda"
     end
 
     local away = name ~= home
@@ -8139,9 +8150,9 @@ local function takeTrip(blockId, live, say)
         local okw, err = goWorld(name, door, live)
         if not okw then ok, why = false, "gagal masuk " .. name .. " (" .. tostring(err) .. ")" end
     end
-    if ok and live() and Pabrik.TakeX >= 0 then
-        say(("Jalan ke posisi ambil (%d,%d)"):format(Pabrik.TakeX, Pabrik.TakeY))
-        if not walkTo(Pabrik.TakeX, Pabrik.TakeY, 60, function() return not live() end) then
+    if ok and live() and tx >= 0 then
+        say(("Jalan ke posisi ambil (%d,%d)"):format(tx, ty))
+        if not walkTo(tx, ty, 60, function() return not live() end) then
             ok, why = false, "tidak bisa jalan ke posisi ambil"
         end
     end
@@ -8156,7 +8167,7 @@ local function takeTrip(blockId, live, say)
             ok, why = false, "Daftar drop belum terbaca; tekan Hubungkan ke game"
         else
             local skip = {}
-            local zone = (not away and Pabrik.TakeX < 0) and Pabrik.Zone or nil
+            local zone = (not ignoreZone and not away and tx < 0) and Pabrik.Zone or nil
             if zone and zone.world ~= rawget(w, "name") then zone = nil end
             local tries = 0
             while live() and Refs.World == w and invCount(blockId) < CAP and tries < 60 do
@@ -8279,8 +8290,17 @@ local function pabrikTake(blockId)
             task.wait(0.8)
             if not live() then return end
 
-            -- 2. Jalankan kode ambil block
-            local ok, got, why = takeTrip(blockId, live, function(t) Pabrik.Status = t end)
+            -- 2. Jalankan kode ambil block (dari Titik Ambil, atau dari Titik Drop Block jika Titik Ambil belum diatur)
+            local targetOverride = nil
+            if not Pabrik.takePointSet() and (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "") then
+                targetOverride = {
+                    world = Pabrik.DropBlockWorld,
+                    x = Pabrik.DropBlockX,
+                    y = Pabrik.DropBlockY,
+                    ignoreZone = true,
+                }
+            end
+            local ok, got, why = takeTrip(blockId, live, function(t) Pabrik.Status = t end, targetOverride)
             Pabrik.AutoTaken = (Pabrik.AutoTaken or 0) + (got or 0)
             local takeErr, takeOffUntil = nil, 0
             if not ok or (got or 0) <= 0 then
@@ -8328,6 +8348,97 @@ local function pabrikTake(blockId)
         if not runOk then
             warn("[Zekio supreme] Pabrik auto ambil error: " .. tostring(runErr))
             Pabrik.Status = "Auto ambil error: " .. tostring(runErr)
+        end
+        if Pabrik.DropId == dropId then
+            Pabrik.DropActive = false
+            Pabrik.DropSource = nil
+            Pabrik.Traveling = false
+            autoEnd()
+        end
+    end)
+end
+
+-- Pabrik auto ambil seed dari titik drop seed ketika seed habis saat mau tanam:
+-- matikan Pabrik & Auto Collect -> ambil seed di titik drop seed -> balik -> nyalakan lagi
+local function pabrikTakeSeed(seedId)
+    if Pabrik.DropActive then return end
+    local s = playerState()
+    local hx, hy
+    if Pabrik.PlantX >= 0 then
+        hx, hy = Pabrik.PlantX, Pabrik.PlantY
+    elseif s then
+        hx, hy = startNode(s)
+    end
+    local home = (Pabrik.Home ~= "" and Pabrik.Home) or Guard.worldName()
+
+    Pabrik.DropActive = true
+    Pabrik.DropId = (Pabrik.DropId or 0) + 1
+    local dropId = Pabrik.DropId
+    Pabrik.DropSource = "pabrik_take_seed"
+    local function live()
+        return alive() and Pabrik.DropActive and Pabrik.DropId == dropId
+    end
+
+    pauseCollectForTrip()
+    Pabrik.stop()
+    Pabrik.Traveling = true
+    Pabrik.Status = "Seed habis: Pabrik & Auto Collect dimatikan otomatis untuk ambil seed di titik drop"
+
+    task.spawn(function()
+        local runOk, runErr = pcall(function()
+            task.wait(0.8)
+            if not live() then return end
+
+            local targetOverride = {
+                world = Pabrik.DropWorld,
+                x = Pabrik.DropX,
+                y = Pabrik.DropY,
+                ignoreZone = true,
+            }
+            local ok, got, why = takeTrip(seedId, live, function(t) Pabrik.Status = t end, targetOverride)
+            local takeOffUntil = 0
+            if not ok or (got or 0) <= 0 then
+                takeOffUntil = os.clock() + 60
+            end
+            Pabrik.TakeSeedOffUntil = takeOffUntil
+
+            if why == "home" then
+                Pabrik.Status = "Gagal pulang ke world pabrik " .. tostring(home)
+                notify("Pabrik", Pabrik.Status, 5)
+                Hook.send("pabrik", "Pabrik berhenti: " .. Pabrik.Status)
+                return
+            end
+            if not live() then return end
+
+            Pabrik.Traveling = true
+            if home ~= "" and Guard.worldName() ~= home then
+                Pabrik.Status = "Bukan di world pabrik (" .. tostring(home) .. "), Pabrik tidak dinyalakan lagi"
+                notify("Pabrik", Pabrik.Status, 5)
+                return
+            end
+            local backOk = true
+            if hx and hy then
+                backOk = walkBackTo(hx, hy, live, function(t) Pabrik.Status = t end)
+            end
+
+            if backOk and live() then
+                Pabrik.DropActive = false
+                Pabrik.DropSource = nil
+                Pabrik.Traveling = false
+                restoreCollectAfterTrip()
+                Pabrik.start()
+                Pabrik.TakeSeedOffUntil = takeOffUntil
+                Pabrik.Status = (got or 0) > 0
+                    and ("Ambil seed " .. itemName(seedId) .. " +" .. got .. ", Pabrik dinyalakan lagi")
+                    or "Seed di titik drop kosong, Pabrik dinyalakan lagi"
+            elseif live() then
+                Pabrik.Status = "Gagal balik ke titik awal pabrik, Pabrik tidak dinyalakan lagi"
+                notify("Pabrik", Pabrik.Status, 5)
+            end
+        end)
+        if not runOk then
+            warn("[Zekio supreme] Pabrik ambil seed error: " .. tostring(runErr))
+            Pabrik.Status = "Ambil seed error: " .. tostring(runErr)
         end
         if Pabrik.DropId == dropId then
             Pabrik.DropActive = false
@@ -8727,8 +8838,10 @@ local function pabrikStep(o)
             waitAuto(200)
             return "wait"
         end
+        local hasBlockSource = Pabrik.takePointSet()
+            or (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
         if invCount(o.block) <= 0 and o.breakMode == "always" and Pabrik.AutoTake
-            and Pabrik.takePointSet() and not Pabrik.DropActive
+            and hasBlockSource and not Pabrik.DropActive
             and os.clock() >= (Pabrik.TakeOffUntil or 0) then
             pabrikTake(o.block)
             return "take"
@@ -8752,6 +8865,15 @@ local function pabrikStep(o)
                     o.phase = "panen"
                     return "next"
                 end
+                -- Jika masih ada block di tas atau di tempat ambil/drop block, selesaikan block dulu sebelum tanam
+                local remBlocks = invCount(o.block)
+                local hasBlockSource = Pabrik.AutoTake and (Pabrik.takePointSet()
+                    or Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
+                    and os.clock() >= (Pabrik.TakeOffUntil or 0)
+                if o.breakMode == "always" and invCount(o.seed) < CAP and (remBlocks > 0 or hasBlockSource) then
+                    o.phase = "ambil"
+                    return "break"
+                end
                 o.phase = "tanam"
                 return "break"
             end
@@ -8761,6 +8883,23 @@ local function pabrikStep(o)
     end
 
     if o.phase == "tanam" then
+        -- Jangan jalan tanam seed jika masih ada block di inventory atau di tempat ambil/drop block
+        if o.breakMode == "always" and seeds < CAP and breakReady() then
+            local hasBlockSource = Pabrik.AutoTake and (Pabrik.takePointSet()
+                or Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "")
+                and os.clock() >= (Pabrik.TakeOffUntil or 0)
+            if blocks > 0 or hasBlockSource then
+                o.plantMoved = nil
+                o.phase = "ambil"
+                return "next"
+            end
+        end
+        -- Jika seed habis di tas, ambil dari titik drop seed
+        if seeds <= 0 and o.drop and Pabrik.pointSet() and not Pabrik.DropActive
+            and os.clock() >= (Pabrik.TakeSeedOffUntil or 0) then
+            pabrikTakeSeed(o.seed)
+            return "take"
+        end
         if seeds > 0 then
             if Pabrik.PlantX >= 0 and not o.plantMoved then
                 o.plantMoved = true
@@ -8833,8 +8972,9 @@ local function pabrikLoop(runId)
         if r ~= "idle" then o.stuckAt = nil end
         if r == "idle" then
             local seeds, blocks = invCount(o.seed), invCount(o.block)
+            local canTakeSeed = Pabrik.pointSet() and os.clock() >= (Pabrik.TakeSeedOffUntil or 0)
             if not nextReady and (nReady or 0) == 0 and seeds <= 0 and blocks <= 0
-                and not o.takePending and not o.takeUnreadable then
+                and not o.takePending and not o.takeUnreadable and not canTakeSeed then
                 if Pabrik.stop then Pabrik.stop("Seed & block habis, tidak ada pohon tumbuh") end
                 break
             end
