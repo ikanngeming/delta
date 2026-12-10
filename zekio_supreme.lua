@@ -7998,16 +7998,13 @@ function Pabrik.pointSet()
     return name ~= "" and name ~= Guard.worldName()
 end
 
--- Titik drop block sudah diatur? (pakai titik drop block sendiri, atau fallback ke titik drop bersama)
+-- Titik drop block sudah diatur? (memakai Titik Block di Tab Titik Drop, atau fallback ke Titik Drop Seed)
 function Pabrik.blockDropPointSet()
-    if Pabrik.DropBlockX >= 0 then return true end
-    local name, door = parseWorldTarget(Pabrik.DropBlockWorld)
-    if door then return true end
-    if name ~= "" and name ~= Guard.worldName() then return true end
+    if Pabrik.takePointSet() then return true end
     return Pabrik.pointSet()
 end
 
--- Pabrik auto drop block: matikan Pabrik & Auto Collect -> drop block -> balik ke titik awal -> nyalakan lagi
+-- Pabrik auto drop block: matikan Pabrik & Auto Collect -> drop block ke Titik Block -> balik -> nyalakan lagi
 local function pabrikDropBlock(blockId, n)
     if Pabrik.DropActive then return end
     local s = playerState()
@@ -8037,11 +8034,14 @@ local function pabrikDropBlock(blockId, n)
             task.wait(0.8)
             if not live() then return end
 
-            local targetOverride = {
-                world = Pabrik.DropBlockWorld,
-                x = Pabrik.DropBlockX,
-                y = Pabrik.DropBlockY,
-            }
+            local targetOverride = nil
+            if Pabrik.takePointSet() then
+                targetOverride = {
+                    world = Pabrik.TakeWorld,
+                    x = Pabrik.TakeX,
+                    y = Pabrik.TakeY,
+                }
+            end
             local items = { { id = blockId, n = n } }
             local ok, why = dropTrip(items, live, function(t) Pabrik.Status = t end, targetOverride)
             Pabrik.DroppedBlock = (Pabrik.DroppedBlock or 0) + (items[1].got or 0)
@@ -8282,17 +8282,13 @@ local function pabrikTake(blockId)
             task.wait(0.8)
             if not live() then return end
 
-            -- 2. Jalankan kode ambil block (dari Titik Ambil, atau dari Titik Drop Block hanya jika Auto Drop Block mati)
-            local targetOverride = nil
-            if not Pabrik.takePointSet() and not Pabrik.DropBlock
-                and (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "") then
-                targetOverride = {
-                    world = Pabrik.DropBlockWorld,
-                    x = Pabrik.DropBlockX,
-                    y = Pabrik.DropBlockY,
-                    ignoreZone = true,
-                }
-            end
+            -- 2. Jalankan kode ambil block dari Titik Block (Tab Titik Drop)
+            local targetOverride = {
+                world = Pabrik.TakeWorld,
+                x = Pabrik.TakeX,
+                y = Pabrik.TakeY,
+                ignoreZone = true,
+            }
             local ok, got, why = takeTrip(blockId, live, function(t) Pabrik.Status = t end, targetOverride)
             Pabrik.AutoTaken = (Pabrik.AutoTaken or 0) + (got or 0)
             local takeErr, takeOffUntil = nil, 0
@@ -8423,11 +8419,14 @@ local function pabrikTakeSeed(seedId)
                 Pabrik.DropActive = false
                 Pabrik.DropSource = nil
                 Pabrik.Traveling = false
+                if (got or 0) > 0 and invCount(seedId) > 0 then
+                    Pabrik.StartPhase = "tanam"
+                end
                 restoreCollectAfterTrip()
                 Pabrik.start()
                 Pabrik.TakeSeedOffUntil = takeOffUntil
                 Pabrik.Status = (got or 0) > 0
-                    and ("Ambil seed " .. itemName(seedId) .. " +" .. got .. ", Pabrik dinyalakan lagi")
+                    and ("Ambil seed " .. itemName(seedId) .. " +" .. got .. ", lanjut tanam")
                     or "Seed di titik drop kosong, Pabrik dinyalakan lagi"
             elseif live() then
                 Pabrik.Status = "Gagal balik ke titik awal pabrik, Pabrik tidak dinyalakan lagi"
@@ -8628,6 +8627,11 @@ local function pabrikDrop(seed, n)
                 Pabrik.DropActive = false
                 Pabrik.DropSource = nil
                 Pabrik.Traveling = false
+                -- Jika masih ada block di tas, langsung lanjut break (jangan lompat ke tanam)
+                if Pabrik.BlockId and invCount(Pabrik.BlockId) > 0 then
+                    Pabrik.PendingBreak = true
+                    Pabrik.StartPhase = "break"
+                end
                 restoreCollectAfterTrip()
                 Pabrik.start()
                 Pabrik.DropError, Pabrik.DropOffUntil = dropErr, dropOffUntil
@@ -8779,27 +8783,40 @@ end
 
 local function canAutoTakeBlock()
     if not Pabrik.AutoTake or os.clock() < (Pabrik.TakeOffUntil or 0) then return false end
-    if Pabrik.takePointSet() then
-        -- Hindari tabrakan jika Auto Drop Block aktif ke titik yang sama persis dengan Titik Ambil Block
-        if Pabrik.DropBlock then
-            local tName, tDoor = parseTakeTarget()
-            local dName, dDoor = parseWorldTarget(Pabrik.DropBlockWorld ~= "" and Pabrik.DropBlockWorld or Pabrik.DropWorld)
-            local dx = Pabrik.DropBlockX >= 0 and Pabrik.DropBlockX or Pabrik.DropX
-            local dy = Pabrik.DropBlockY >= 0 and Pabrik.DropBlockY or Pabrik.DropY
-            if tName == dName and tDoor == dDoor and Pabrik.TakeX == dx and Pabrik.TakeY == dy then
-                return false
+    return Pabrik.takePointSet()
+end
+
+-- Cek cepat apakah masih ada minimal 1 tile kosong yang boleh ditanami
+local function hasPlantableSpot(o)
+    local w = Refs.World
+    if not w then return false end
+    local cfg = pabrikCfg(o, false, true)
+    local W, H = w.w, w.h
+    for y = 0, H - 2 do
+        local frow, below = w.fg[y], w.fg[y + 1]
+        if frow and below then
+            for x = 0, W - 1 do
+                if (frow[x] or 0) == 0 and (below[x] or 0) ~= 0 then
+                    local idx = y * W + x
+                    if (not cfg.plantSet or cfg.plantSet[idx])
+                        and not (cfg.exclude and cfg.exclude[idx])
+                        and (not cfg.area or cfg.area(x, y))
+                        and plantSpotOk(x, y, o.seed) then
+                        return true
+                    end
+                end
             end
         end
-        return true
-    end
-    if not Pabrik.DropBlock and (Pabrik.DropBlockX >= 0 or tostring(Pabrik.DropBlockWorld or ""):gsub("%s", "") ~= "") then
-        return true
     end
     return false
 end
 
 -- 1 langkah pabrik. o = { seed, block, drop, breakMode, whole, exclude, live, phase }
--- Hasil: "drop" | "work" | "take" | "move" | "wait" | "break" | "next" | "idle" (+ detik ke pohon siap)
+-- Alur ketat agar fitur tidak bertabrakan:
+--   1. PANEN : panen semua pohon siap
+--   2. AMBIL + BREAK : habiskan SEMUA block (di world, di Titik Block, dan di tas) sampai 0
+--   3. TANAM : tanam SEMUA seed (ambil dari Titik Drop Seed jika habis) sampai lahan penuh / seed habis
+--   4. TUNGGU: tunggu pohon siap lagi
 local function pabrikStep(o)
     if not o.live() or not alive() then return "wait" end
     local seeds, blocks = invCount(o.seed), invCount(o.block)
@@ -8813,15 +8830,17 @@ local function pabrikStep(o)
         pabrikDrop(o.seed, seeds - Pabrik.Keep)
         return "drop"
     end
-    -- drop block lebihan (JANGAN jalan jika block baru saja diambil oleh Ambil Block untuk di-break!)
-    if o.drop and Pabrik.DropBlock and not Pabrik.PendingBreak and Pabrik.blockDropPointSet() and not Pabrik.DropActive
+    -- drop block lebihan (hanya saat panen/ambil; JANGAN jalan jika block baru diambil untuk di-break!)
+    if o.drop and Pabrik.DropBlock and not Pabrik.PendingBreak and o.phase ~= "break"
+        and Pabrik.blockDropPointSet() and not Pabrik.DropActive
         and blocks >= Pabrik.DropBlockAt and blocks > Pabrik.KeepBlock
         and os.clock() >= (Pabrik.DropBlockOffUntil or 0) then
         pabrikDropBlock(o.block, blocks - Pabrik.KeepBlock)
         return "drop"
     end
 
-    if o.phase ~= "panen" and Pabrik.wantHarvest(o) then
+    -- Hanya pindah ke panen jika sedang tidak di tengah fase break/tanam yang belum selesai
+    if o.phase == "tunggu" and Pabrik.wantHarvest(o) then
         o.phase = "panen"
         Pabrik.Phase = "PANEN"
         Pabrik.Status = "Pohon siap, lanjut panen"
@@ -8900,7 +8919,7 @@ local function pabrikStep(o)
     end
 
     if o.phase == "tanam" then
-        -- Jangan jalan tanam seed jika masih ada block di inventory atau di tempat ambil/drop block
+        -- ATURAN KERAS 1: Jangan tanam seed jika masih ada block di tas atau di Titik Block
         if Pabrik.BlockFirst and o.breakMode == "always" and seeds < CAP and breakReady() then
             if blocks > 0 then
                 o.plantMoved = nil
@@ -8912,9 +8931,9 @@ local function pabrikStep(o)
                 return "next"
             end
         end
-        -- Jika seed habis di tas, ambil dari titik drop seed
+        -- ATURAN KERAS 2: Jika seed di tas habis padahal masih ada lahan kosong, ambil seed dari Titik Drop Seed
         if seeds <= 0 and o.drop and Pabrik.AutoTakeSeed and Pabrik.pointSet() and not Pabrik.DropActive
-            and os.clock() >= (Pabrik.TakeSeedOffUntil or 0) then
+            and os.clock() >= (Pabrik.TakeSeedOffUntil or 0) and hasPlantableSpot(o) then
             pabrikTakeSeed(o.seed)
             return "take"
         end
@@ -8923,15 +8942,12 @@ local function pabrikStep(o)
                 o.plantMoved = true
                 if not atTile(Pabrik.PlantX, Pabrik.PlantY) then
                     Pabrik.Status = ("Jalan ke posisi mulai tanam (%d,%d)"):format(Pabrik.PlantX, Pabrik.PlantY)
-                    walkTo(Pabrik.PlantX, Pabrik.PlantY, 45, function()
-                        return not o.live() or Pabrik.wantHarvest(o)
-                    end)
-                    if Pabrik.wantHarvest(o) then o.plantMoved = nil; o.phase = "panen"; return "next" end
+                    walkTo(Pabrik.PlantX, Pabrik.PlantY, 45, function() return not o.live() end)
                 end
             end
             FC = pabrikCfg(o, false, true)
+            FC.yieldHarvest = nil -- selesaikan menanam semua seed dulu, jangan terpotong panen/break
             local r = fieldStep()
-            if r == "harvest" then o.plantMoved = nil; o.phase = "panen"; return "next" end
             if r ~= "idle" then return r end
         end
         o.plantMoved = nil
@@ -14287,9 +14303,7 @@ do (function()
     local pCtl = box(PTab, "Kontrol", true)
     local pPlant = box(PTab, "Mulai tanam & arah", true)
     local pBreak = box(PTab, "Posisi & tile break", true)
-    local pDrop = box(PTab, "Drop seed", true)
-    local pDropBlock = box(PTab, "Drop block", false)
-    local pTake = box(PTab, "Ambil block (jika habis)", false)
+    local pDrop = box(PTab, "Drop & Ambil (atur lokasi di tab Titik Drop)", true)
 
     safe(function()
         UI.PabrikToggle = pCtl:Toggle({
@@ -14426,7 +14440,7 @@ do (function()
     safe(function()
         pDrop:Toggle({
             Title = "Auto drop seed",
-            Desc = "Ke titik drop (tab Titik Drop)",
+            Desc = "Ke Titik Seed (atur lokasi & arah di tab Titik Drop)",
             Value = Pabrik.Drop,
             Callback = function(on) Pabrik.Drop = on end,
         })
@@ -14447,22 +14461,22 @@ do (function()
     })
 
     safe(function()
-        pDropBlock:Toggle({
+        pDrop:Toggle({
             Title = "Auto drop block",
-            Desc = "Drop block otomatis (matikan Pabrik & Auto Collect -> drop -> balik -> nyalakan lagi)",
+            Desc = "Ke Titik Block di tab Titik Drop (jika penuh saat panen)",
             Value = Pabrik.DropBlock,
             Callback = function(on) Pabrik.DropBlock = on end,
         })
     end)
 
-    addNumber(pDropBlock, {
+    addNumber(pDrop, {
         Title = "Sisakan block",
-        Desc = "Jumlah block yang disisakan di tas",
+        Desc = "Jumlah block yang disisakan di tas saat drop block",
         Min = 0, Max = 199, Step = 1, Default = Pabrik.KeepBlock,
         Callback = function(v) Pabrik.KeepBlock = math.floor(v) end,
     })
 
-    addNumber(pDropBlock, {
+    addNumber(pDrop, {
         Title = "Drop kalau block sudah",
         Desc = "Contoh 190 & sisakan 0 = drop 190",
         Min = 2, Max = 200, Step = 1, Default = Pabrik.DropBlockAt,
@@ -14470,97 +14484,11 @@ do (function()
     })
 
     safe(function()
-        UI.DropBlockWorldInput = pDropBlock:Input({
-            Title = "World drop block (opsional)",
-            Desc = "Kosong = ikut Titik Drop bersama | WORLD | WORLD:ID",
-            Value = Pabrik.DropBlockWorld,
-            Placeholder = "STORAGE:1",
-            Callback = function(t) Pabrik.DropBlockWorld = tostring(t or "") end,
-        })
-    end)
-
-    safe(function()
-        pDropBlock:Button({
-            Title = "Pakai posisi sekarang untuk drop block",
-            Desc = "Berdiri di tempat drop block (boleh beda world), lalu tekan",
-            Callback = function()
-                local x, y = Auto.here()
-                if not x then
-                    notify("Pabrik", "Kamu belum masuk world", 3)
-                    return
-                end
-                Pabrik.DropBlockX, Pabrik.DropBlockY = x, y
-                if not string.find(Pabrik.DropBlockWorld or "", ":", 1, true) then
-                    Pabrik.DropBlockWorld = Guard.worldName()
-                    if UI.DropBlockWorldInput then pcall(function() UI.DropBlockWorldInput:Set(Pabrik.DropBlockWorld) end) end
-                end
-                notify("Pabrik", ("Posisi drop block (%d,%d) di %s"):format(x, y, Pabrik.DropBlockWorld), 4)
-            end,
-        })
-    end)
-
-    safe(function()
-        pDropBlock:Button({
-            Title = "Hapus posisi drop block",
-            Desc = "Kembali ikut Titik Drop bersama / titik kedatangan",
-            Callback = function()
-                Pabrik.DropBlockX, Pabrik.DropBlockY = -1, -1
-                notify("Pabrik", "Posisi drop block dihapus", 3)
-            end,
-        })
-    end)
-
-    safe(function()
-        pTake:Toggle({
+        pDrop:Toggle({
             Title = "Auto ambil block",
-            Desc = "Saat block habis: matikan Pabrik & Auto Collect -> ambil block -> balik -> nyalakan lagi",
+            Desc = "Ambil block dari Titik Block (tab Titik Drop) sebelum tanam",
             Value = Pabrik.AutoTake,
             Callback = function(on) Pabrik.AutoTake = on end,
-        })
-    end)
-
-    safe(function()
-        UI.PabrikTakeWorldInput = pTake:Input({
-            Title = "World ambil block",
-            Desc = "Kosong = world ini | WORLD | WORLD:ID (sinkron dengan tab Titik Drop)",
-            Value = Pabrik.TakeWorld,
-            Placeholder = "STORAGE:2",
-            Callback = function(t)
-                Pabrik.TakeWorld = tostring(t or "")
-                if UI.TakeWorldInput then pcall(function() UI.TakeWorldInput:Set(Pabrik.TakeWorld) end) end
-            end,
-        })
-    end)
-
-    safe(function()
-        pTake:Button({
-            Title = "Pakai posisi sekarang untuk ambil block",
-            Desc = "Berdiri di tempat drop block (boleh beda world), lalu tekan",
-            Callback = function()
-                local x, y = Auto.here()
-                if not x then
-                    notify("Pabrik", "Kamu belum masuk world", 3)
-                    return
-                end
-                Pabrik.TakeX, Pabrik.TakeY = x, y
-                if not string.find(Pabrik.TakeWorld or "", ":", 1, true) then
-                    Pabrik.TakeWorld = Guard.worldName()
-                    if UI.PabrikTakeWorldInput then pcall(function() UI.PabrikTakeWorldInput:Set(Pabrik.TakeWorld) end) end
-                    if UI.TakeWorldInput then pcall(function() UI.TakeWorldInput:Set(Pabrik.TakeWorld) end) end
-                end
-                notify("Pabrik", ("Posisi ambil block (%d,%d) di %s"):format(x, y, Pabrik.TakeWorld), 4)
-            end,
-        })
-    end)
-
-    safe(function()
-        pTake:Button({
-            Title = "Hapus posisi ambil block",
-            Desc = "Ambil di titik kedatangan (pintu) / world ini saja",
-            Callback = function()
-                Pabrik.TakeX, Pabrik.TakeY = -1, -1
-                notify("Pabrik", "Posisi ambil block dihapus", 3)
-            end,
         })
     end)
 
@@ -14589,13 +14517,12 @@ do (function()
                         Pabrik.BreakX >= 0 and ("(" .. Pabrik.BreakX .. "," .. Pabrik.BreakY .. ")") or "belum diatur",
                         countKeys(Pabrik.Tiles)),
                     ("Drop S : %s | sisakan %d, drop >= %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.Keep, Pabrik.DropAt),
-                    ("Drop B : %s | sisakan %d, drop >= %d"):format(
-                        Pabrik.DropBlock and ((Pabrik.DropBlockWorld ~= "" and Pabrik.DropBlockWorld or dropAt)
-                            .. (Pabrik.DropBlockX >= 0 and (" (" .. Pabrik.DropBlockX .. "," .. Pabrik.DropBlockY .. ")") or "")) or "mati",
-                        Pabrik.KeepBlock, Pabrik.DropBlockAt),
-                    ("Ambil B: %s"):format(Pabrik.AutoTake and ((Pabrik.TakeWorld ~= "" and Pabrik.TakeWorld or "world ini")
-                        .. (Pabrik.TakeX >= 0 and (" (" .. Pabrik.TakeX .. "," .. Pabrik.TakeY .. ")") or "")) or "mati"),
-                    "Pola   : panen ready -> ambil block -> break -> tanam",
+                    ("Block  : %s | drop %s | ambil %s"):format(
+                        (Pabrik.TakeWorld ~= "" and Pabrik.TakeWorld or "world ini")
+                            .. (Pabrik.TakeX >= 0 and (" (" .. Pabrik.TakeX .. "," .. Pabrik.TakeY .. ")") or ""),
+                        Pabrik.DropBlock and (">=" .. Pabrik.DropBlockAt) or "mati",
+                        Pabrik.AutoTake and "ON" or "mati"),
+                    "Pola   : panen -> habiskan semua block -> tanam semua seed -> tunggu",
                     ("Hasil  : panen %d | tanam %d | drop seed %d | drop block %d | ambil %d"):format(Pabrik.Harvested,
                         Pabrik.Planted, Pabrik.Dropped, Pabrik.DroppedBlock or 0, (Pabrik.BlocksTaken or 0) + (Pabrik.AutoTaken or 0)),
                     "Panen  : " .. Pabrik.harvestStatus(),
