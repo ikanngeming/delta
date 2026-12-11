@@ -444,7 +444,7 @@ local State = {
     Mode = "Place + Break",       -- "Place + Break" | "Break saja" | "Place saja"
     PlaceMs = 250,                -- jeda setelah tiap place
     BreakMs = 220,                -- jeda tiap pukulan (normal 220)
-    AfterBreakMs = 300,           -- jeda setelah block hancur
+    AfterBreakMs = 0,             -- jeda setelah block hancur (0 = langsung lanjut)
     HitsOverride = 0,             -- jumlah pukulan manual (0 = otomatis)
     BreakBackground = true,       -- selalu ikut pecah background (tanpa tombol)
     MultiTarget = 1,              -- jumlah tile dipukul bergantian (1 = biasa)
@@ -2466,8 +2466,8 @@ local function canBreak(id)
     return h == nil or h > 0
 end
 
--- Jeda singkat setelah tile baru di-place sebelum dipukul
-local PLACE_GUARD = 0.16
+-- Game abaikan pukulan ke tile yang baru di-place (< 0.28 detik)
+local PLACE_GUARD = 0.28
 
 -- Place 1 tile kalau kosong. Hasil: "place" / "habis" / nil
 local function tryPlace(x, y)
@@ -3728,29 +3728,31 @@ local function farmLoop(runId)
                 while #active < K and nextI <= #tiles do
                     local t = tiles[nextI]
                     nextI = nextI + 1
-                    if Drops.tileReady(t) then active[#active + 1] = { x = t.x, y = t.y, n = 0 } end
+                    if breakableAt(t.x, t.y) then active[#active + 1] = { x = t.x, y = t.y, n = 0 } end
                 end
                 if #active == 0 then break end
                 local hits, rayDir
                 if K > 1 and raymanOn() then hits, rayDir = raymanLine(px, py, active) end
-                if not rayDir then hits = { active[1] } end
-                local ready = true
-                for _, a in ipairs(hits) do if not Drops.tileReady(a) then ready = false; a.done = true end end
-                if not ready then rayDir = nil end
+                if not rayDir then
+                    hits = {}
+                    for i = 1, math.min(K, #active) do hits[i] = active[i] end
+                end
                 local gap = ((State.Override and State.Override.breakMs) or State.BreakMs) / 1000
-                local settle = math.min(0.18, math.max(0.02, gap * 0.85))
                 local t0, hit, broke = os.clock(), false, false
                 if rayDir then raymanAct(rayDir) end
                 for i, a in ipairs(hits) do
                     if not live() then break end
-                    if i > 1 then task.wait(math.min(0.05, math.max(0.015, gap * 0.25))) end
+                    if i > 1 then task.wait(rayDir and 0.03 or 0.015) end
                     if not live() then break end
-                    local clear, blocker = Drops.tileReady(a)
-                    if not clear then
+                    -- Cek ulang apakah tile sudah hancur sebelum memukul lagi
+                    local fg0, bg0 = tileAt("fg", a.x, a.y), tileAt("bg", a.x, a.y)
+                    if fg0 == nil or (fg0 == 0 and (not State.BreakBackground or bg0 == 0 or not canBreak(bg0))) then
                         a.done = true
-                        State.WorkReason, State.LastAction = Drops.blockReason(blocker), Drops.blockReason(blocker)
                     else
-                        local r, why = tryBreak(a.x, a.y, nil, true, settle, live)
+                        local layer0 = (fg0 ~= 0) and "fg" or "bg"
+                        local id0 = (layer0 == "fg") and fg0 or bg0
+                        a.layer, a.id = layer0, id0
+                        local r, why = tryBreak(a.x, a.y, nil, true, nil, live)
                         if not live() then break end
                         if why == "native-missing" or why == "punch-error" then
                             stopFarm(State.LastAction); return
@@ -3761,7 +3763,7 @@ local function farmLoop(runId)
                             acted = acted or r ~= nil
                         end
                         if r == "broke" then
-                            broke, a.done = true, true -- collect before another layer or place cycle
+                            broke, a.done = true, true
                             local key = a.x .. "," .. a.y
                             pendingBg[key] = State.BreakBackground and tileAt("fg", a.x, a.y) == 0
                                 and canBreak(tileAt("bg", a.x, a.y)) or nil
@@ -3769,9 +3771,39 @@ local function farmLoop(runId)
                             stopFarm(("Tile (%d,%d) belum berubah setelah %d percobaan. %s")
                                 :format(a.x, a.y, a.n, State.LastAction))
                             return
-                        elseif r == nil and why ~= "punch-rejected" then a.done = true end
+                        elseif r == nil and why ~= "punch-rejected" and why ~= "tile-changed" then
+                            a.done = true
+                        end
                     end
                     a.used = true
+                end
+                -- Tunggu jeda antar pukulan sambil langsung mendeteksi block yang baru hancur dari server
+                if hit then
+                    local waitGap = gap
+                    if rayDir then waitGap = math.max(waitGap, 0.15) end
+                    local untilAt = t0 + waitGap
+                    while live() and os.clock() < untilAt do
+                        local allDone = true
+                        for _, a in ipairs(hits) do
+                            if not a.done and a.layer and a.id then
+                                if tileAt(a.layer, a.x, a.y) ~= a.id then
+                                    a.done, broke = true, true
+                                    local key = a.x .. "," .. a.y
+                                    Drops.brokeAt[key] = os.clock()
+                                    State.Broken += 1
+                                    pendingBg[key] = State.BreakBackground and tileAt("fg", a.x, a.y) == 0
+                                        and canBreak(tileAt("bg", a.x, a.y)) or nil
+                                else
+                                    allDone = false
+                                end
+                            end
+                        end
+                        if allDone then break end
+                        task.wait(0.015)
+                    end
+                    -- Jika semua target sudah hancur lebih cepat, pastikan tetap menghormati sisa jeda minimal
+                    local rem = untilAt - os.clock()
+                    if rem > 0.005 then task.wait(rem) end
                 end
                 local nextActive = {}
                 for _, a in ipairs(active) do if not a.done and not a.used then nextActive[#nextActive + 1] = a end end
@@ -3780,12 +3812,6 @@ local function farmLoop(runId)
                     if not a.done then nextActive[#nextActive + 1] = a end
                 end
                 active = nextActive
-                if hit then
-                    local waitGap = gap
-                    if rayDir then waitGap = math.max(waitGap, 0.15) end
-                    local rest = waitGap - (os.clock() - t0)
-                    if rest > 0.005 then task.wait(rest) end
-                end
                 if broke and State.AfterBreakMs > 0 then task.wait(State.AfterBreakMs / 1000) end
                 if live() and os.clock() - lastStatus >= 1 then
                     lastStatus = os.clock()
