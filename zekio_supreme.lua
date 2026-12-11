@@ -1606,11 +1606,11 @@ Config.add("Farmer", Farmer, {
 -- versi ini, pilihan awal tetap harvest saja, tanpa tanam / auto drop.
 Farmer.Drop = false
 if Farmer.HarvestOnly then Farmer.Harvest, Farmer.Plant = true, false end
--- update 1084: game memberi jeda minimal antar aksi (place ~0.135 dtk, pukul ~0.19 dtk)
-State.PlaceMs = math.max(State.PlaceMs, 140)
-State.BreakMs = math.max(State.BreakMs, 200)
-Farmer.HarvestMs = math.max(Farmer.HarvestMs, 140)
-Farmer.PlantMs = math.max(Farmer.PlantMs, 140)
+-- Jeda minimal yang bisa diatur sampai 30 ms untuk mode cepat
+State.PlaceMs = math.max(State.PlaceMs, 30)
+State.BreakMs = math.max(State.BreakMs, 30)
+Farmer.HarvestMs = math.max(Farmer.HarvestMs, 50)
+Farmer.PlantMs = math.max(Farmer.PlantMs, 50)
 Config.add("Misc", Misc, { "Speed" })
 Config.add("Chat", Spam, { "Texts", "IntervalSec" })
 Config.add("Lahan", Land, { "X0", "X1", "Y0" })
@@ -2466,8 +2466,8 @@ local function canBreak(id)
     return h == nil or h > 0
 end
 
--- Game abaikan pukulan ke tile yang baru di-place (< 0.3 detik)
-local PLACE_GUARD = 0.32
+-- Jeda singkat setelah tile baru di-place sebelum dipukul
+local PLACE_GUARD = 0.16
 
 -- Place 1 tile kalau kosong. Hasil: "place" / "habis" / nil
 local function tryPlace(x, y)
@@ -3737,18 +3737,20 @@ local function farmLoop(runId)
                 local ready = true
                 for _, a in ipairs(hits) do if not Drops.tileReady(a) then ready = false; a.done = true end end
                 if not ready then rayDir = nil end
+                local gap = ((State.Override and State.Override.breakMs) or State.BreakMs) / 1000
+                local settle = math.min(0.18, math.max(0.02, gap * 0.85))
                 local t0, hit, broke = os.clock(), false, false
                 if rayDir then raymanAct(rayDir) end
                 for i, a in ipairs(hits) do
                     if not live() then break end
-                    if i > 1 then task.wait(0.05) end
+                    if i > 1 then task.wait(math.min(0.05, math.max(0.015, gap * 0.25))) end
                     if not live() then break end
                     local clear, blocker = Drops.tileReady(a)
                     if not clear then
                         a.done = true
                         State.WorkReason, State.LastAction = Drops.blockReason(blocker), Drops.blockReason(blocker)
                     else
-                        local r, why = tryBreak(a.x, a.y, nil, true, 0.18, live)
+                        local r, why = tryBreak(a.x, a.y, nil, true, settle, live)
                         if not live() then break end
                         if why == "native-missing" or why == "punch-error" then
                             stopFarm(State.LastAction); return
@@ -3779,9 +3781,9 @@ local function farmLoop(runId)
                 end
                 active = nextActive
                 if hit then
-                    local gap = ((State.Override and State.Override.breakMs) or State.BreakMs) / 1000
-                    if rayDir then gap = math.max(gap, 0.35) end
-                    local rest = gap - (os.clock() - t0)
+                    local waitGap = gap
+                    if rayDir then waitGap = math.max(waitGap, 0.15) end
+                    local rest = waitGap - (os.clock() - t0)
                     if rest > 0.005 then task.wait(rest) end
                 end
                 if broke and State.AfterBreakMs > 0 then task.wait(State.AfterBreakMs / 1000) end
@@ -9861,7 +9863,7 @@ function Build.punch(x, y, includeBg, live)
     local before = State.Broken
     local result = tryBreak(x, y, includeBg)
     if not result then Build.Status = State.LastAction or "Pukulan game gagal; tekan Hubungkan ke game" end
-    Build.NextPunchAt = os.clock() + math.max(200, Build.PunchMs or 200) / 1000
+    Build.NextPunchAt = os.clock() + math.max(50, Build.PunchMs or 200) / 1000
     if result == "hit" then
         while valid() and tileAt(layer, x, y) == id and os.clock() < Build.NextPunchAt do
             task.wait(math.min(0.025, Build.NextPunchAt - os.clock()))
@@ -11789,15 +11791,15 @@ end)
 
 addNumber(SpeedTab, {
     Title = "Speed Place (ms)",
-    Desc = "Jeda setelah tiap place",
-    Min = 140, Max = 1000, Step = 10, Default = State.PlaceMs,
+    Desc = "Jeda setelah tiap place (bisa sampai 30 ms)",
+    Min = 30, Max = 1000, Step = 10, Default = State.PlaceMs,
     Callback = function(v) State.PlaceMs = math.floor(v) end,
 })
 
 addNumber(SpeedTab, {
     Title = "Speed Break (ms)",
-    Desc = "Jeda tiap pukulan (normal 220). Dipakai juga Clear",
-    Min = 200, Max = 1000, Step = 10, Default = State.BreakMs,
+    Desc = "Jeda tiap pukulan (bisa sampai 30 ms, normal 150-220). Dipakai juga Pabrik & Clear",
+    Min = 30, Max = 1000, Step = 10, Default = State.BreakMs,
     Callback = function(v) State.BreakMs = math.floor(v) end,
 })
 
@@ -11810,8 +11812,8 @@ addNumber(SpeedTab, {
 
 addNumber(SpeedTab, {
     Title = "Jeda setelah hancur (ms)",
-    Desc = "Tunggu sebelum lanjut ke tile berikutnya",
-    Min = 0, Max = 1500, Step = 50, Default = State.AfterBreakMs,
+    Desc = "Tunggu sebelum lanjut ke tile berikutnya (0 = langsung lanjut)",
+    Min = 0, Max = 1500, Step = 10, Default = State.AfterBreakMs,
     Callback = function(v) State.AfterBreakMs = math.floor(v) end,
 })
 
