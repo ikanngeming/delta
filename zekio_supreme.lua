@@ -10810,6 +10810,19 @@ Auto.releaseInput = releaseInput
 Auto.BadEdge = BadEdge
 Auto.ClearFail = ClearFail
 Auto.resetReach = function() Reach = nil end
+Auto.goWorld = goWorld
+Auto.parseWorldTarget = parseWorldTarget
+Auto.dropItems = dropItems
+Auto.faceDropDir = faceDropDir
+Auto.pauseCollectForTrip = pauseCollectForTrip
+Auto.restoreCollectAfterTrip = restoreCollectAfterTrip
+Auto.solidAt = solidAt
+Auto.autoBegin = autoBegin
+Auto.autoEnd = autoEnd
+Auto.playerState = playerState
+Auto.canTry = canTry
+Auto.takeDrop = takeDrop
+Auto.CAP = CAP
 end)() end -- do (gerak otomatis)
 
 ---------------------------------------------------------------------
@@ -12092,6 +12105,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         end
         if Splice.Running and Splice.stop then Splice.stop() end
         if Vend.Running and Vend.stop then Vend.stop() end
+        if Auto.Storage and Auto.Storage.Running and Auto.Storage.stop then Auto.Storage.stop() end
         if Spam.On then
             Spam.On = false
             if UI.SpamToggle then pcall(function() UI.SpamToggle:Set(false) end) end
@@ -14972,6 +14986,625 @@ do (function()
                 if UI.DropPointStatus and txt ~= UI.DropPointShown then
                     UI.DropPointShown = txt
                     pcall(function() UI.DropPointStatus:SetDesc(txt) end)
+                end
+            end
+            task.wait(1)
+        end
+    end)
+end)() end
+
+---------------------------------------------------------------------
+-- STORAGE: Auto Collect 1 Item 1 World -> Auto Drop (Seed / Block terpisah)
+---------------------------------------------------------------------
+Auto.Storage = {
+    Running = false,
+    RunId = 0,
+    ItemId = nil,          -- 1 item yang di-collect (seed atau block)
+    CollectWorld = "",     -- "" = world ini | "WORLD" | "WORLD:ID"
+    DropAt = 200,          -- drop kalau jumlah di tas sudah mencapai ini (penuh)
+    AutoStop = false,      -- true = berhenti saat drop habis | false = tunggu drop baru
+    -- Tempat Drop Seed (otomatis dipakai jika item = seed)
+    SeedWorld = "",        -- "" = world ini | "WORLD" | "WORLD:ID"
+    SeedX = -1, SeedY = -1,
+    SeedDir = "Kanan",     -- "Kanan" | "Kiri" | "Otomatis"
+    -- Tempat Drop Block (otomatis dipakai jika item = block / lainnya)
+    BlockWorld = "",       -- "" = world ini | "WORLD" | "WORLD:ID"
+    BlockX = -1, BlockY = -1,
+    BlockDir = "Kanan",    -- "Kanan" | "Kiri" | "Otomatis"
+    -- Statistik & status
+    Collected = 0,
+    Dropped = 0,
+    Trips = 0,
+    Phase = "-",
+    Status = "-",
+    Shown = nil,
+    ItemSig = nil,
+    Seen = {},
+}
+
+Config.add("Storage", Auto.Storage, {
+    "ItemId", "CollectWorld", "DropAt", "AutoStop",
+    "SeedWorld", "SeedX", "SeedY", "SeedDir",
+    "BlockWorld", "BlockX", "BlockY", "BlockDir",
+})
+
+do (function()
+    local S = Auto.Storage
+    local floor, abs = math.floor, math.abs
+
+    local function isSeedItem(id)
+        local it = id and ItemDB[id]
+        return it ~= nil and it.kind == "seed"
+    end
+
+    local function dropTargetFor(id, fallbackWorld)
+        local seed = isSeedItem(id)
+        local rawW = seed and S.SeedWorld or S.BlockWorld
+        local dx = seed and S.SeedX or S.BlockX
+        local dy = seed and S.SeedY or S.BlockY
+        local dir = seed and S.SeedDir or S.BlockDir
+        local name, door = Auto.parseWorldTarget(rawW)
+        if name == "" then name = fallbackWorld or Guard.worldName() end
+        return name, door, dx, dy, dir, seed
+    end
+
+    local function bagFull(id)
+        local cap = math.clamp(math.floor(S.DropAt or 200), 1, Auto.CAP or 200)
+        if invCount(id) >= cap then return true end
+        if Refs.Inv then
+            local okr, room = pcall(function() return Refs.Inv:room(id) end)
+            if okr and type(room) == "number" and room <= 0 then return true end
+        end
+        return false
+    end
+
+    local function ensureWorld(targetName, targetDoor, live, label)
+        if not live() then return false, "dibatalkan" end
+        local cur = Guard.worldName()
+        if targetName ~= "" and (cur ~= targetName or targetDoor ~= nil) then
+            S.Status = ("Pergi ke %s%s (%s)"):format(targetName, targetDoor and (":" .. targetDoor) or "", label)
+            local okw, err = Auto.goWorld(targetName, targetDoor, live)
+            if not okw then
+                return false, ("gagal masuk %s (%s)"):format(targetName, tostring(err))
+            end
+        end
+        return true
+    end
+
+    local function doDrop(id, collectName, live)
+        local amount = invCount(id)
+        if amount <= 0 then return true end
+        local dName, dDoor, dx, dy, dir, isSeed = dropTargetFor(id, collectName)
+        local jenis = isSeed and "Seed" or "Block"
+        S.Phase = "DROP " .. string.upper(jenis)
+        Pabrik.Traveling = true
+        Auto.pauseCollectForTrip()
+        Auto.releaseInput()
+
+        local ok, err = true, nil
+        local runOk, runErr = pcall(function()
+            local settleAt = os.clock() + 0.3
+            while live() and os.clock() < settleAt do task.wait(0.05) end
+            if not live() then ok, err = false, "dibatalkan"; return end
+
+            local okw, errw = ensureWorld(dName, dDoor, live, "drop " .. jenis)
+            if not okw then ok, err = false, errw; return end
+
+            if dx >= 0 and live() then
+                S.Status = ("Jalan ke posisi drop %s (%d,%d)"):format(jenis, dx, dy)
+                if not Auto.walkTo(dx, dy, 60, function() return not live() end) then
+                    ok, err = false, "gagal jalan ke posisi drop " .. jenis
+                    return
+                end
+            end
+            if not live() then ok, err = false, "dibatalkan"; return end
+
+            Auto.faceDropDir(dir, live)
+            local curCount = invCount(id)
+            if curCount <= 0 then return end
+            S.Status = ("Drop %s x%d di %s"):format(itemName(id), curCount, Guard.worldName())
+            local got, derr = Auto.dropItems(id, curCount, live)
+            if (got or 0) > 0 then
+                S.Dropped = (S.Dropped or 0) + got
+                S.Trips = (S.Trips or 0) + 1
+                notify("Storage", ("Drop %s x%d di %s"):format(itemName(id), got, Guard.worldName()), 4)
+            end
+            if derr then ok, err = false, derr end
+        end)
+
+        Auto.restoreCollectAfterTrip()
+        Pabrik.Traveling = false
+        if not runOk then ok, err = false, tostring(runErr) end
+        return ok, err
+    end
+
+    local function storageLoop(runId)
+        local function live() return S.Running and alive() and S.RunId == runId end
+        local id = S.ItemId
+        local cName, cDoor = Auto.parseWorldTarget(S.CollectWorld)
+        if cName == "" then cName = Guard.worldName() end
+        local enteredCollect = false
+        local skip = {}
+
+        while live() do
+            local dName, dDoor, dx, dy = dropTargetFor(id, cName)
+            local sameWorld = (dName == cName) and (dDoor == nil)
+
+            -- 1. Jika tas sudah penuh -> langsung pergi drop
+            if bagFull(id) then
+                local okd, derr = doDrop(id, cName, live)
+                if not live() then break end
+                if not okd then
+                    S.Status = "Drop gagal: " .. tostring(derr) .. " (coba lagi 10 dtk)"
+                    local waitUntil = os.clock() + 10
+                    while live() and os.clock() < waitUntil do task.wait(0.25) end
+                end
+                enteredCollect = false
+                continue
+            end
+
+            -- 2. Pastikan berada di World Collect
+            S.Phase = "COLLECT"
+            if Guard.worldName() ~= cName or (cDoor ~= nil and not enteredCollect) then
+                Pabrik.Traveling = true
+                local okw, errw = ensureWorld(cName, cDoor, live, "collect")
+                Pabrik.Traveling = false
+                if not okw then
+                    if not live() then break end
+                    S.Status = tostring(errw) .. " (coba lagi 10 dtk)"
+                    local waitUntil = os.clock() + 10
+                    while live() and os.clock() < waitUntil do task.wait(0.25) end
+                    continue
+                end
+                enteredCollect = true
+                table.clear(skip)
+            end
+            if not live() then break end
+
+            -- 3. Cari drop item yang dipilih di world collect
+            Drops.bindWorld()
+            if not Drops.list then pcall(findDropRefs) end
+            local w = Refs.World
+            if not w or not Drops.list then
+                S.Status = "Daftar drop belum terbaca; menunggu..."
+                task.wait(1)
+                continue
+            end
+
+            local st, now = Auto.playerState(), os.clock()
+            if not st or st.dead then
+                task.wait(0.3)
+                continue
+            end
+
+            local best, dist = nil, nil
+            for _, d in ipairs(Drops.snapshot()) do
+                if d.id == id and d.n > 0 and not d.display
+                    and d.x >= 0 and d.y >= 0 and d.x < w.w and d.y < w.h
+                    and not Auto.solidAt(floor(d.x), floor(d.y))
+                    and Auto.canTry(d, now) and (not skip[d.uid] or now >= skip[d.uid])
+                    and not (sameWorld and dx >= 0 and abs(d.x - dx) <= 2.5 and abs(d.y - dy) <= 2.5) then
+                    local ddx, ddy = d.x - st.x, d.y - (st.y - 0.475)
+                    local dd = ddx * ddx + 4 * ddy * ddy
+                    if not dist or dd < dist then best, dist = d, dd end
+                end
+            end
+
+            if not best then
+                -- Tidak ada lagi drop item tersebut di world collect
+                if invCount(id) > 0 then
+                    local okd, derr = doDrop(id, cName, live)
+                    if not live() then break end
+                    if not okd then
+                        S.Status = "Drop sisa gagal: " .. tostring(derr)
+                        task.wait(5)
+                    end
+                    enteredCollect = false
+                end
+                if not live() then break end
+                if S.AutoStop then
+                    S.stop("Semua drop " .. itemName(id) .. " di " .. cName .. " selesai dikumpulkan & di-drop")
+                    break
+                else
+                    S.Phase = "MENUNGGU"
+                    S.Status = "Drop " .. itemName(id) .. " habis di " .. cName .. "; menunggu drop baru..."
+                    local waitUntil = os.clock() + 1.5
+                    while live() and os.clock() < waitUntil do task.wait(0.2) end
+                end
+                continue
+            end
+
+            -- 4. Pungut drop terdekat
+            local before = invCount(id)
+            local function cancel()
+                return not live() or Refs.World ~= w or invCount(id) > before or bagFull(id)
+            end
+            local function takeNearby()
+                if cancel() or State.CollectMode ~= "Remote" or Drops.key(Drops.list, best) == nil
+                    or not Auto.canTry(best, os.clock()) then return end
+                local cur, R = Auto.playerState(), (State.CollectRadius or 3) + 0.2
+                if cur and abs(best.x - cur.x) <= R and abs(best.y - (cur.y - 0.475)) <= R then
+                    pcall(Auto.takeDrop, best)
+                end
+            end
+
+            S.Status = ("Ambil %s di (%d,%d)"):format(itemName(id), floor(best.x), floor(best.y))
+            takeNearby()
+            if live() and Refs.World == w and invCount(id) <= before then
+                pcall(Move.visitDrop, best, cancel)
+            end
+            Auto.releaseInput()
+            if not live() or Refs.World ~= w then continue end
+            takeNearby()
+
+            local untilAt = os.clock() + 0.6
+            while live() and Refs.World == w and invCount(id) <= before
+                and best.taking and os.clock() < untilAt do
+                task.wait(0.05)
+            end
+            local got = invCount(id) - before
+            if got > 0 then
+                S.Collected = (S.Collected or 0) + got
+            else
+                skip[best.uid] = os.clock() + 4
+            end
+            task.wait(0.05)
+        end
+        Auto.releaseInput()
+    end
+
+    function S.stop(reason)
+        S.Running = false
+        S.RunId = (S.RunId or 0) + 1
+        S.Phase = "-"
+        Pabrik.Traveling = false
+        Auto.stopWalk()
+        if not Pabrik.DropActive then Auto.restoreCollectAfterTrip() end
+        Auto.autoEnd()
+        Auto.releaseInput()
+        S.Status = reason or "Dihentikan"
+        if UI.StorageToggle then pcall(function() UI.StorageToggle:Set(false) end) end
+        if reason then notify("Storage", reason, 5) end
+    end
+
+    function S.start()
+        if S.Running then return end
+        local err
+        local id = S.ItemId
+        local cName, cDoor = Auto.parseWorldTarget(S.CollectWorld)
+        if cName == "" then cName = Guard.worldName() end
+        local dName, dDoor, dx, _, _, isSeed = dropTargetFor(id, cName)
+        if not Refs.World then
+            err = "Data world belum ketemu. Tekan 'Hubungkan ke game'"
+        elseif not Auto.playerState() then
+            err = "Kamu belum masuk world"
+        elseif not id then
+            err = "Pilih 1 item yang mau di-collect dulu"
+        elseif dName == cName and not dDoor and dx < 0 then
+            err = isSeed
+                and "Atur Tempat Drop Seed dulu (world beda atau simpan posisi drop seed)"
+                or "Atur Tempat Drop Block dulu (world beda atau simpan posisi drop block)"
+        end
+        if err then
+            notify("Storage", err, 4)
+            if UI.StorageToggle then pcall(function() UI.StorageToggle:Set(false) end) end
+            return
+        end
+        if State.Running and not State.Override then stopFarm("Dihentikan karena Storage dimulai") end
+        if Clear.Running then stopClear("Dihentikan karena Storage dimulai") end
+        if Farmer.Running then stopFarmer("Dihentikan karena Storage dimulai") end
+        if Pabrik.Running then Pabrik.stop("Dihentikan karena Storage dimulai") end
+        if Splice.Running and Splice.stop then Splice.stop("Dihentikan karena Storage dimulai") end
+        if Vend.Running and Vend.stop then Vend.stop("Dihentikan karena Storage dimulai") end
+
+        S.Running = true
+        S.RunId = (S.RunId or 0) + 1
+        S.Phase = "MULAI"
+        S.Status = ("Mulai collect %s (%s)"):format(itemName(id), isSeed and "Seed" or "Block")
+        Auto.autoBegin()
+        if UI.StorageToggle then pcall(function() UI.StorageToggle:Set(true) end) end
+        local runId = S.RunId
+        task.spawn(function()
+            local ok, e = pcall(storageLoop, runId)
+            if not ok then
+                warn("[Zekio supreme] Storage error: " .. tostring(e))
+                if S.RunId == runId then S.stop("Error: " .. tostring(e)) end
+            end
+        end)
+    end
+
+    local function itemLabels()
+        local ids = {}
+        local function addId(id)
+            if type(id) ~= "number" or id <= 0 then return end
+            local it = ItemDB[id]
+            if not it or it.kind == "tool" or it.lock then return end
+            ids[id] = true
+        end
+        if S.ItemId then addId(S.ItemId) end
+        for id in pairs(S.Seen) do addId(id) end
+        if Refs.Inv and type(Refs.Inv.items) == "table" then
+            for id, n in pairs(Refs.Inv.items) do
+                if type(n) == "number" and n > 0 then addId(id) end
+            end
+        end
+        for _, d in ipairs(Drops.snapshot()) do
+            if d.id and d.n > 0 and not d.display then addId(d.id) end
+        end
+        local list = {}
+        for id in pairs(ids) do list[#list + 1] = id end
+        table.sort(list, function(a, b) return itemName(a) < itemName(b) end)
+        local labels, selected = {}, nil
+        for _, id in ipairs(list) do
+            local tag = isSeedItem(id) and "Seed" or "Block"
+            local lbl = ("%s (%s) [%d]"):format(itemName(id), tag, id)
+            labels[#labels + 1] = lbl
+            if id == S.ItemId then selected = lbl end
+        end
+        return labels, selected
+    end
+
+    -- ===== TAB: STORAGE =====
+    local STab = makeTab("Storage", "archive", "farm")
+
+    safe(function()
+        UI.StorageStatus = STab:Paragraph({ Title = "Status Storage", Desc = "-" })
+    end)
+
+    local sCtl = box(STab, "Kontrol & Item (1 Item 1 World)", true)
+    local sCol = box(STab, "World Collect (Sumber)", true)
+    local sSeed = box(STab, "Tempat Drop Seed", true)
+    local sBlock = box(STab, "Tempat Drop Block", true)
+
+    safe(function()
+        UI.StorageToggle = sCtl:Toggle({
+            Title = "Jalankan Storage",
+            Desc = "Collect 1 item di World Collect -> jika penuh otomatis drop ke tempat Seed / Block -> balik collect lagi",
+            Value = false,
+            Callback = function(on)
+                if on then S.start() elseif S.Running then S.stop() end
+            end,
+        })
+    end)
+
+    safe(function()
+        local labels, sel = itemLabels()
+        UI.StorageItemDropdown = sCtl:Dropdown({
+            Title = "Pilih 1 item",
+            Desc = "Otomatis pilih tempat drop Seed jika item = Seed, atau Block jika item = Block",
+            Values = (#labels > 0) and labels or { "(belum ada item)" },
+            Value = sel,
+            Callback = function(opt)
+                local id = tonumber(string.match(tostring(opt or ""), "%[(%d+)%]$"))
+                if id then
+                    S.ItemId = id
+                    S.Seen[id] = true
+                end
+            end,
+        })
+    end)
+
+    function S.refreshItems(force)
+        if not UI.StorageItemDropdown then return 0 end
+        local labels, sel = itemLabels()
+        local sig = table.concat(labels, "|")
+        if not force and sig == S.ItemSig then return #labels end
+        S.ItemSig = sig
+        UI.later("storageItems", function()
+            UI.exec(function()
+                UI.StorageItemDropdown:Refresh((#labels > 0) and labels or { "(belum ada item)" })
+                if sel then UI.StorageItemDropdown:Select(sel) end
+            end)
+        end)
+        return #labels
+    end
+
+    safe(function()
+        sCtl:Button({
+            Title = "Pakai item yang dipegang",
+            Desc = "Pegang block / seed di tas game, lalu tekan tombol ini",
+            Callback = function()
+                local id = nil
+                if Refs.Inv then pcall(function() id = tonumber(Refs.Inv.selected) end) end
+                local it = id and ItemDB[id]
+                if not it or it.kind == "tool" or it.lock then
+                    notify("Storage", "Pegang dulu block / seed di tas game (bukan tool)", 4)
+                    return
+                end
+                S.ItemId = id
+                S.Seen[id] = true
+                S.refreshItems(true)
+                notify("Storage", ("Item dipilih: %s (%s)"):format(itemName(id), isSeedItem(id) and "Seed" or "Block"), 4)
+            end,
+        })
+    end)
+
+    safe(function()
+        sCtl:Button({
+            Title = "Muat ulang daftar item",
+            Desc = "Ambil daftar item dari tas & drop di world ini",
+            Callback = function()
+                local n = S.refreshItems(true)
+                notify("Storage", "Daftar item dimuat: " .. n .. " item", 3)
+            end,
+        })
+    end)
+
+    addNumber(sCtl, {
+        Title = "Drop saat jumlah mencapai",
+        Desc = "Default 200 (penuh). Jika tas sudah mencapai jumlah ini, langsung pergi drop",
+        Min = 1, Max = 200, Step = 1, Default = S.DropAt,
+        Callback = function(v) S.DropAt = math.floor(v) end,
+    })
+
+    safe(function()
+        sCtl:Toggle({
+            Title = "Berhenti otomatis jika drop habis",
+            Desc = "Aktif = stop setelah semua drop di world collect habis. Mati = tunggu drop baru",
+            Value = S.AutoStop,
+            Callback = function(on) S.AutoStop = on end,
+        })
+    end)
+
+    -- World Collect (Sumber)
+    safe(function()
+        UI.StorageCollectWorldInput = sCol:Input({
+            Title = "World collect",
+            Desc = "Kosong = world ini | WORLD | WORLD:ID (masuk lewat pintu ID)",
+            Value = S.CollectWorld,
+            Placeholder = "FARM1 atau FARM1:1",
+            Callback = function(t) S.CollectWorld = tostring(t or "") end,
+        })
+    end)
+
+    safe(function()
+        sCol:Button({
+            Title = "Pakai world sekarang untuk collect",
+            Desc = "Isi World collect dengan nama world saat ini",
+            Callback = function()
+                local wn = Guard.worldName()
+                if wn == "" then
+                    notify("Storage", "Kamu belum masuk world", 3)
+                    return
+                end
+                S.CollectWorld = wn
+                if UI.StorageCollectWorldInput then pcall(function() UI.StorageCollectWorldInput:Set(wn) end) end
+                notify("Storage", "World collect diatur ke: " .. wn, 3)
+            end,
+        })
+    end)
+
+    -- Tempat Drop Seed
+    safe(function()
+        UI.StorageSeedWorldInput = sSeed:Input({
+            Title = "World drop seed",
+            Desc = "Bisa world berbeda atau sama (Kosong = world ini | WORLD | WORLD:ID)",
+            Value = S.SeedWorld,
+            Placeholder = "STORAGE_SEED:1",
+            Callback = function(t) S.SeedWorld = tostring(t or "") end,
+        })
+    end)
+
+    safe(function()
+        sSeed:Button({
+            Title = "Simpan posisi drop seed (posisi sekarang)",
+            Desc = "Berdiri di tempat drop seed (boleh di world sama atau beda), lalu tekan",
+            Callback = function()
+                local x, y = Auto.here()
+                if not x then notify("Storage", "Kamu belum masuk world", 3); return end
+                S.SeedX, S.SeedY = x, y
+                if not string.find(S.SeedWorld or "", ":", 1, true) then
+                    S.SeedWorld = Guard.worldName()
+                    if UI.StorageSeedWorldInput then pcall(function() UI.StorageSeedWorldInput:Set(S.SeedWorld) end) end
+                end
+                notify("Storage", ("Drop Seed: (%d,%d) di %s"):format(x, y, S.SeedWorld), 4)
+            end,
+        })
+    end)
+
+    safe(function()
+        sSeed:Button({
+            Title = "Hapus posisi drop seed",
+            Desc = "Drop seed di titik kedatangan (pintu) saja",
+            Callback = function()
+                S.SeedX, S.SeedY = -1, -1
+                notify("Storage", "Posisi drop seed dihapus", 3)
+            end,
+        })
+    end)
+
+    safe(function()
+        sSeed:Dropdown({
+            Title = "Arah drop seed",
+            Values = { "Kanan", "Kiri", "Otomatis" },
+            Value = S.SeedDir,
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v == "Kanan" or v == "Kiri" or v == "Otomatis" then S.SeedDir = v end
+            end,
+        })
+    end)
+
+    -- Tempat Drop Block
+    safe(function()
+        UI.StorageBlockWorldInput = sBlock:Input({
+            Title = "World drop block",
+            Desc = "Bisa world berbeda atau sama (Kosong = world ini | WORLD | WORLD:ID)",
+            Value = S.BlockWorld,
+            Placeholder = "STORAGE_BLOCK:1",
+            Callback = function(t) S.BlockWorld = tostring(t or "") end,
+        })
+    end)
+
+    safe(function()
+        sBlock:Button({
+            Title = "Simpan posisi drop block (posisi sekarang)",
+            Desc = "Berdiri di tempat drop block (boleh di world sama atau beda), lalu tekan",
+            Callback = function()
+                local x, y = Auto.here()
+                if not x then notify("Storage", "Kamu belum masuk world", 3); return end
+                S.BlockX, S.BlockY = x, y
+                if not string.find(S.BlockWorld or "", ":", 1, true) then
+                    S.BlockWorld = Guard.worldName()
+                    if UI.StorageBlockWorldInput then pcall(function() UI.StorageBlockWorldInput:Set(S.BlockWorld) end) end
+                end
+                notify("Storage", ("Drop Block: (%d,%d) di %s"):format(x, y, S.BlockWorld), 4)
+            end,
+        })
+    end)
+
+    safe(function()
+        sBlock:Button({
+            Title = "Hapus posisi drop block",
+            Desc = "Drop block di titik kedatangan (pintu) saja",
+            Callback = function()
+                S.BlockX, S.BlockY = -1, -1
+                notify("Storage", "Posisi drop block dihapus", 3)
+            end,
+        })
+    end)
+
+    safe(function()
+        sBlock:Dropdown({
+            Title = "Arah drop block",
+            Values = { "Kanan", "Kiri", "Otomatis" },
+            Value = S.BlockDir,
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v == "Kanan" or v == "Kiri" or v == "Otomatis" then S.BlockDir = v end
+            end,
+        })
+    end)
+
+    local function fmtSpot(rawW, x, y, dir)
+        local n, door = Auto.parseWorldTarget(rawW)
+        return (n ~= "" and n or "world ini")
+            .. (door and (":" .. door) or "")
+            .. (x >= 0 and (" (" .. x .. "," .. y .. ")") or " (pintu)")
+            .. " | " .. tostring(dir or "Kanan")
+    end
+
+    task.spawn(function()
+        while alive() do
+            if UI.visible("Storage") then
+                if not S.Running then S.refreshItems(false) end
+                local id = S.ItemId
+                local kindTxt = id and (isSeedItem(id) and "Seed" or "Block") or "-"
+                local cName, cDoor = Auto.parseWorldTarget(S.CollectWorld)
+                local colTxt = (cName ~= "" and cName or "world ini") .. (cDoor and (":" .. cDoor) or "")
+                local txt = table.concat({
+                    "Status     : " .. (S.Running and ("JALAN - " .. tostring(S.Phase)) or "BERHENTI"),
+                    ("Item       : %s (%s) | di tas: x%d / drop >= %d"):format(
+                        id and itemName(id) or "belum dipilih", kindTxt, id and invCount(id) or 0, S.DropAt or 200),
+                    "Collect    : " .. colTxt,
+                    "Drop Seed  : " .. fmtSpot(S.SeedWorld, S.SeedX, S.SeedY, S.SeedDir),
+                    "Drop Block : " .. fmtSpot(S.BlockWorld, S.BlockX, S.BlockY, S.BlockDir),
+                    ("Hasil      : diambil %d | di-drop %d | trip %d"):format(S.Collected or 0, S.Dropped or 0, S.Trips or 0),
+                    "Aksi       : " .. tostring(S.Status or "-"),
+                }, "\n")
+                if UI.StorageStatus and txt ~= S.Shown then
+                    S.Shown = txt
+                    pcall(function() UI.StorageStatus:SetDesc(txt) end)
                 end
             end
             task.wait(1)
