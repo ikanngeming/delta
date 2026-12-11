@@ -4868,23 +4868,29 @@ function Drops.touchAll(tiles, hx, hy, live)
         AutoInput.left, AutoInput.right = false, false
         return false
     end
-    -- lompat kecil (tap = naik +-1.4 tile, tidak sampai naik ke atas baris block), di udara geser ke toX
-    local function hop(toX)
+    -- lompat sesuai tinggi target (1 tile = sedang, 2+ tile / paling atas = lompat penuh), di udara geser ke toX
+    local function hop(toX, needH)
         AutoInput.left, AutoInput.right = false, false
         local c0 = playerState()
         if not c0 then return end
         local y0 = c0.y
+        local high = (needH or 1) >= 2
+        local targetRise = high and 2.15 or 1.25
+        local maxHold = high and 0.45 or 0.24
         AutoInput.jump = true
-        local t0, air = os.clock(), false
-        while valid() and os.clock() - t0 < 1.4 do
+        local t0, air, airAt = os.clock(), false, nil
+        while valid() and os.clock() - t0 < 1.6 do
             task.wait()
             local c = playerState()
             if not c or c.dead then break end
             if not c.grounded then
-                air = true
-                AutoInput.jump = false -- tap: lepas begitu lepas dari tanah
+                if not air then air, airAt = true, os.clock() end
+                -- Tahan tombol lompat sampai tinggi cukup atau mencapai puncak (tidak langsung tap singkat)
+                if (c.y <= y0 - targetRise) or (os.clock() - airAt >= maxHold) or ((c.vy or 0) > 0.5) then
+                    AutoInput.jump = false
+                end
             end
-            if toX and air and c.y <= y0 - 0.25 then steerX(c, toX, 0.1) else AutoInput.left, AutoInput.right = false, false end
+            if toX and air and c.y <= y0 - 0.35 then steerX(c, toX, 0.1) else AutoInput.left, AutoInput.right = false, false end
             if air and c.grounded then break end
             if not air and os.clock() - t0 > 0.35 then break end
         end
@@ -4900,23 +4906,30 @@ function Drops.touchAll(tiles, hx, hy, live)
     end
     if lo < hx and walkable(hx - 1, lo) then moveTo(lo + 0.5) end
     if hi > hx and walkable(hx + 1, hi) then moveTo(hi + 0.5) end
-    -- baris atas: lompat di bawah tile yang masih ada drop-nya (maks 4 lompatan)
-    for _ = 1, 4 do
+    -- baris atas (1 & 2 tile di atas badan, termasuk item paling atas): lompat tinggi di bawah tile yang masih ada drop
+    for _ = 1, 6 do
         local cs = playerState()
         if not cs or not valid() then break end
         local cur = floor(cs.x)
-        local cols = {}
+        local cols, colNeed = {}, {}
         for _, t in ipairs(has) do
-            if t.y == hy - 1 and abs(t.x - hx) <= 3 and ground(t.x) and walkable(cur, t.x)
+            if t.y <= hy - 1 and t.y >= hy - 2 and abs(t.x - hx) <= 3 and ground(t.x) and walkable(cur, t.x)
                 and not solidAt(t.x, t.y) and dropsAt(t) then
-                cols[#cols + 1] = t.x
+                local need = hy - t.y
+                if not colNeed[t.x] then
+                    cols[#cols + 1] = t.x
+                    colNeed[t.x] = need
+                elseif need > colNeed[t.x] then
+                    colNeed[t.x] = need
+                end
             end
         end
         if #cols == 0 then break end
         table.sort(cols, function(p, q) return abs(p - cur) < abs(q - cur) end)
         local a = cols[1]
         if a ~= cur then moveTo(a + 0.5) end
-        hop(cols[2] and (cols[2] + 0.5) or nil) -- sambil geser ke tile berikutnya
+        local nextX = (cols[2] and colNeed[a] == 1) and (cols[2] + 0.5) or nil
+        hop(nextX, colNeed[a])
     end
     -- balik ke posisi kerja
     local ok = valid() and moveTo(hx + 0.5, 2)
@@ -5101,6 +5114,9 @@ function Move.visitDrop(d, cancel)
     if not path and ty + 1 < w.h then
         path = astar(sx, sy, { [(ty + 1) * W + tx] = true }, tx, ty + 1, 0.5, false)
     end
+    if not path and ty + 2 < w.h then
+        path = astar(sx, sy, { [(ty + 2) * W + tx] = true }, tx, ty + 2, 0.5, false)
+    end
     if not path then path = astar(sx, sy, goal, tx, ty, 1.2, false) end
     if not path then return false, "nopath" end
     if cancel and cancel() then return false, "cancelled" end
@@ -5115,17 +5131,24 @@ function Move.visitDrop(d, cancel)
     if cancel and cancel() then return false, "cancelled" end
     local function left() return (d.n or 0) > 0 and Drops.key(Drops.list, d) ~= nil end
     local cur = playerState()
-    if left() and cur and cur.grounded and abs(d.x - cur.x) <= 0.9 and d.y < cur.y - 0.9 and d.y > cur.y - 2.6 then
-        -- drop di atas kepala: lompat sekali supaya kena badan
+    if left() and cur and cur.grounded and abs(d.x - cur.x) <= 1.1 and d.y < cur.y - 0.8 and d.y > cur.y - 3.4 then
+        -- drop di atas kepala (termasuk paling atas): lompat penuh sampai tersentuh / puncak
+        local y0 = cur.y
         AutoInput.active = true
         AutoInput.jump = true
-        task.wait(0.25)
-        AutoInput.jump = false
-        local t0 = os.clock()
+        local t0, air, airAt = os.clock(), false, nil
         repeat
-            task.wait(0.05)
+            task.wait(0.03)
             local c = playerState()
-        until not c or c.grounded or os.clock() - t0 > 1.5
+            if not c or (cancel and cancel()) then break end
+            if not c.grounded then
+                if not air then air, airAt = true, os.clock() end
+                if not left() or (os.clock() - airAt >= 0.48) or ((c.vy or 0) > 0.5) then
+                    AutoInput.jump = false
+                end
+            end
+        until (air and c.grounded) or os.clock() - t0 > 1.7 or (not air and os.clock() - t0 > 0.35)
+        AutoInput.jump = false
         waitNearDrops(0.5)
     end
     if left() then return false, "left" end
