@@ -7545,7 +7545,13 @@ local function landCols(k)
     local x0 = math.clamp(math.floor(math.min(Land.X0, Land.X1)), 0, w.w - 1)
     local x1 = math.clamp(math.floor(math.max(Land.X0, Land.X1)), 0, w.w - 1)
     local cols = {}
-    if not Land.Stairs or x1 - x0 < 4 then -- tanpa pinggiran zig-zag / terlalu sempit: baris penuh
+    if not Land.Stairs then -- tanpa pinggiran zig-zag: ujung kiri (x0) & kanan (x1) dibiarkan kosong
+        if x1 - x0 >= 2 then
+            for x = x0 + 1, x1 - 1 do cols[#cols + 1] = x end
+        else
+            for x = x0, x1 do cols[#cols + 1] = x end
+        end
+    elseif x1 - x0 < 4 then -- terlalu sempit untuk tangga
         for x = x0, x1 do cols[#cols + 1] = x end
     elseif k % 2 == 0 then
         for x = x0 + 1, x1 - 1 do cols[#cols + 1] = x end
@@ -14224,7 +14230,7 @@ do (function()
     safe(function()
         lShape:Toggle({
             Title = "Pinggiran zig-zag (tangga kiri/kanan)",
-            Desc = "Aktif = ujung baris dibuka zig-zag untuk naik-turun | Mati = baris penuh, naik-turun otomatis pecah block lalu pasang lagi",
+            Desc = "Aktif = tangga zig-zag kiri/kanan | Mati = ujung kiri & kanan dikosongkan (x0+1..x1-1), naik-turun pecah & pasang lagi",
             Value = Land.Stairs,
             Callback = function(on)
                 Land.Stairs = on
@@ -14315,7 +14321,7 @@ do (function()
                         "Status   : " .. (Build.Running and "JALAN" or "BERHENTI") .. " - " .. Build.Phase,
                         (#rows > 0) and ("Bentuk   : %d baris (y %d-%d), x %d-%d, 1 kosong per baris, %s"):format(
                             #rows, rows[1], rows[#rows], math.min(Land.X0, Land.X1), math.max(Land.X0, Land.X1),
-                            Land.Stairs and "pinggiran zig-zag" or "baris penuh (naik-turun pecah & pasang lagi)")
+                            Land.Stairs and "pinggiran zig-zag" or "ujung kiri & kanan kosong")
                             or "Bentuk   : tidak ada baris yang muat (Y atas terlalu bawah)",
                         ("Block    : %s | punya %d | butuh %d%s"):format(Build.BlockId and itemName(Build.BlockId) or "-",
                             have, info.need, (info.need > have) and (" (kurang " .. (info.need - have) .. ")") or " (cukup)"),
