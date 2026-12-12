@@ -3700,24 +3700,21 @@ local function farmLoop(runId)
 
             local function remoteCollectNear()
                 if not (State.AutoCollect or State.Override) or State.CollectMode ~= "Remote" or not Drops.list then return end
-                local s = Auto.playerState and Auto.playerState() or nil
-                if not s and type(Refs.State) == "function" then
+                local s = nil
+                if type(Refs.State) == "function" then
                     local okS, st = pcall(Refs.State)
                     if okS and type(st) == "table" then s = st end
                 end
                 if not s or s.dead or type(s.x) ~= "number" then return end
-                local canFn = canTry or Auto.canTry
-                local takeFn = takeDrop or Auto.takeDrop
-                if type(canFn) ~= "function" or type(takeFn) ~= "function" then return end
                 local R = (State.CollectRadius or 3) + 0.2
                 local now = os.clock()
                 local queued = 0
                 for _, d in ipairs(Drops.snapshot()) do
                     if queued >= 3 or Drops.pool().busy >= 4 then break end
-                    if d.n > 0 and not d.display and canFn(d, now) and Drops.room(d.id) > 0
+                    if d.n > 0 and not d.display and canTry(d, now) and Drops.room(d.id) > 0
                         and math.abs(d.x - s.x) <= R and math.abs(d.y - (s.y - 0.475)) <= R then
                         queued += 1
-                        task.spawn(takeFn, d)
+                        task.spawn(takeDrop, d)
                     end
                 end
             end
