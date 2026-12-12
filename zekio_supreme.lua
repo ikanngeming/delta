@@ -11831,6 +11831,18 @@ local function safe(fn)
     if not ok then warn("[Zekio supreme] UI error: " .. tostring(err)) end
 end
 
+-- Kotak di dalam tab yang bisa dibuka / ditutup (supaya tab tidak terlihat penuh).
+-- WindUI lama tanpa fitur ini: cuma judul, elemen tetap di tab.
+local function box(tab, title, opened)
+    local ok, sec = pcall(function()
+        return tab:Section({ Title = title, Box = true, BoxBorder = true, Opened = opened == true })
+    end)
+    if ok and type(sec) == "table" and type(sec.Toggle) == "function" then return sec end
+    pcall(function() tab:Section({ Title = title }) end)
+    return tab
+end
+local Box = {}
+
 -- Tab paling atas: Dashboard (menyatu di dalam 1 menu WindUI)
 do (function()
     local DashTab = Window:Tab({ Title = "Dashboard", Icon = "home" })
@@ -11925,18 +11937,6 @@ local function makeTab(title, icon, group)
     UI.Tabs[title] = tab
     return tab
 end
-
--- Kotak di dalam tab yang bisa dibuka / ditutup (supaya tab tidak terlihat penuh).
--- WindUI lama tanpa fitur ini: cuma judul, elemen tetap di tab.
-local function box(tab, title, opened)
-    local ok, sec = pcall(function()
-        return tab:Section({ Title = title, Box = true, BoxBorder = true, Opened = opened == true })
-    end)
-    if ok and type(sec) == "table" and type(sec.Toggle) == "function" then return sec end
-    pcall(function() tab:Section({ Title = title }) end)
-    return tab
-end
-local Box = {}
 
 -- Angka pakai Slider; kalau gagal, pakai kotak input
 local function addNumber(tab, o)
