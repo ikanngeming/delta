@@ -9923,9 +9923,21 @@ local function overlapsPlayer(x, y, s)
     return x + 1 > s.x - 0.3 and x < s.x + 0.3 and y + 1 > s.y - 0.95 and y < s.y
 end
 
+-- Batas jangkauan pasang block Dirt Farm: maks 5 tile ke atas (dy >= -5)
+-- dan maks 4 tile ke bawah (dy <= 4) agar tidak pernah gagal pasang karena kejauhan.
+local function buildReaches(s, tx, ty, R)
+    if not s then return false end
+    local _, sy = startNode(s)
+    local dy = ty - sy
+    if dy < -5 or dy > 4 then return false end
+    local maxR = math.min(R or (buildReach() - 0.08), 5)
+    return abs(tx + 0.5 - s.x) <= maxR and abs(ty + 0.5 - (s.y - 0.475)) <= math.max(maxR, 5.2)
+end
+
 local function placeBuild(t, s)
     local id = Build.BlockId
     if invCount(id) <= (Build.Reserve or 0) or overlapsPlayer(t.x, t.y, s) then return false end
+    if not buildReaches(s, t.x, t.y, buildReach() - 0.08) then return false end
     if not placeOk(t.x, t.y) then
         skipTile(Build.Skip, t.idx, 120)
         return false
@@ -10508,7 +10520,7 @@ function Build.carveStep(P, list, live)
         if not skipped(Build.Skip, t.idx) and #goals < 8 then goals[#goals + 1] = t end
     end
     if #goals == 0 then return "none" end
-    local r = Build.goNear(goals, math.min(punchReach(), buildReach()) - 0.35, nil, goals[1].kind == "fill")
+    local r = Build.goNear(goals, math.min(punchReach(), buildReach(), 4.1) - 0.35, nil, goals[1].kind == "fill")
     if r == "nopath" then
         -- Kelompok ini saja ditunda; jangan tandai seluruh baris gagal.
         for _, t in ipairs(goals) do skipTile(Build.Skip, t.idx, 5) end
@@ -10593,7 +10605,7 @@ function Build.placeStep(P)
         if done >= 2 then break end
         local cur = playerState()
         if not cur or not cur.grounded then break end
-        if stateReaches(cur, t.x, t.y, R) and (onRow or under or entry[t.x]) then
+        if buildReaches(cur, t.x, t.y, R) and (onRow or under or entry[t.x]) then
             if fgIdAt(t.x, t.y) ~= 0 then
                 -- tile lahan berisi pohon / lava / hiasan: pecah dulu
                 if not canWorkAt(t.x, t.y) then
@@ -10629,7 +10641,7 @@ function Build.placeStep(P)
     if done > 0 then return "work" end
     if invCount(Build.BlockId) <= (Build.Reserve or 0) then return "none" end
 
-    local RR = buildReach() - 0.35
+    local RR = math.min(buildReach() - 0.35, 3.8)
     -- naik ke baris ini lalu pasang ke depan (baris jadi jembatan)
     if hasAny and not under then
         local r = Build.goNear(T, RR, y - 1, true)
