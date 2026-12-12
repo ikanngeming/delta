@@ -1614,7 +1614,7 @@ Farmer.HarvestMs = math.max(Farmer.HarvestMs, 50)
 Farmer.PlantMs = math.max(Farmer.PlantMs, 50)
 Config.add("Misc", Misc, { "Speed" })
 Config.add("Chat", Spam, { "Texts", "IntervalSec" })
-Config.add("Lahan", Land, { "X0", "X1", "Y0" })
+Config.add("Lahan", Land, { "X0", "X1", "Y0", "Stairs" })
 Config.add("Bangun", Build, { "BlockId", "ThenPabrik", "BreakX", "BreakY", "Tiles" })
 Config.add("Vending", Vend, { "Mode", "Point", "Items", "DropX", "DropY" })
 Config.add("Pabrik", Pabrik, {
@@ -7461,7 +7461,13 @@ local function walkTo(tx, ty, maxSec, cancel)
                 break
             end
             local path = astar(sx, sy, goal, tx, ty, 0.5, false)
-            if not path then break end -- tidak ada jalan
+            if not path then
+                if not Land.Stairs and Build.stepVertical and math.abs(ty - sy) >= 2
+                    and Build.stepVertical(ty, function() return alive() and Move.Homing and not (cancel and cancel()) end) then
+                    continue
+                end
+                break -- tidak ada jalan
+            end
             if #path > 0 then
                 local _, why = followPath(path, cancel)
                 if why == "cancelled" then break end
@@ -7492,7 +7498,7 @@ local function landRows()
     local y0 = math.max(1, math.floor(Land.Y0))
     local c = Land.Cache
     local now = os.clock()
-    if c and c.w == w and c.x0 == x0 and c.x1 == x1 and c.y0 == y0 and now - c.at < 2 then
+    if c and c.w == w and c.x0 == x0 and c.x1 == x1 and c.y0 == y0 and c.stairs == Land.Stairs and now - c.at < 2 then
         return c.rows
     end
     local rows = {}
@@ -7516,7 +7522,7 @@ local function landRows()
         if hr * 2 > span then break end -- baris ini bedrock: jadi lantai paling bawah
         y += 2
     end
-    Land.Cache = { w = w, x0 = x0, x1 = x1, y0 = y0, at = now, rows = rows }
+    Land.Cache = { w = w, x0 = x0, x1 = x1, y0 = y0, stairs = Land.Stairs, at = now, rows = rows }
     return rows
 end
 
@@ -7539,7 +7545,7 @@ local function landCols(k)
     local x0 = math.clamp(math.floor(math.min(Land.X0, Land.X1)), 0, w.w - 1)
     local x1 = math.clamp(math.floor(math.max(Land.X0, Land.X1)), 0, w.w - 1)
     local cols = {}
-    if x1 - x0 < 4 then -- terlalu sempit untuk tangga
+    if not Land.Stairs or x1 - x0 < 4 then -- tanpa pinggiran zig-zag / terlalu sempit: baris penuh
         for x = x0, x1 do cols[#cols + 1] = x end
     elseif k % 2 == 0 then
         for x = x0 + 1, x1 - 1 do cols[#cols + 1] = x end
@@ -10143,6 +10149,136 @@ function Build.lavaStep(P, live)
     return true
 end
 
+-- Naik / turun 1 baris saat pinggiran zig-zag dimatikan:
+-- pecah 1 block lantai/atap -> lewat ke baris tujuan -> pasang kembali block tersebut.
+function Build.stepVertical(targetY, live)
+    local w = Refs.World
+    local s = playerState()
+    if not w or not s or s.dead then return false end
+    local sx, sy = startNode(s)
+    if abs(targetY - sy) < 2 then return false end
+    local goDown = targetY > sy
+    local hy = goDown and (sy + 1) or (sy - 1)
+    if hy < 0 or hy >= w.h then return false end
+
+    -- Cari 1 tile block yang bisa dipecah di sekitar sx
+    local hx, origId, side = nil, nil, nil
+    for _, dx in ipairs({ 0, 1, -1 }) do
+        local cx = sx + dx
+        if cx >= 0 and cx < w.w then
+            local id = fgIdAt(cx, hy)
+            if id ~= 0 and canBreak(id) and canWorkAt(cx, hy) then
+                if goDown then
+                    hx, origId = cx, id
+                    break
+                else
+                    -- Untuk naik, pastikan ada pijakan di kiri atau kanan lubang
+                    if cx + 1 < w.w and solidAt(cx + 1, hy) and not solidAt(cx + 1, hy - 1) then
+                        hx, origId, side = cx, id, 1
+                        break
+                    elseif cx - 1 >= 0 and solidAt(cx - 1, hy) and not solidAt(cx - 1, hy - 1) then
+                        hx, origId, side = cx, id, -1
+                        break
+                    end
+                end
+            end
+        end
+    end
+    if not hx then return false end
+
+    local function isLive()
+        if live then return live() and alive() and Refs.World == w end
+        return Build.Running and alive() and Refs.World == w
+    end
+
+    -- 1. Pecah block penghalang
+    Build.Status = (goDown and "Turun: pecah " or "Naik: pecah ") .. itemName(origId) .. (" (%d,%d)"):format(hx, hy)
+    local broke = false
+    for _ = 1, 30 do
+        if not isLive() then releaseInput(); return false end
+        if fgIdAt(hx, hy) == 0 then broke = true; break end
+        if Build.Running and Build.punch then
+            local r, why = Build.punch(hx, hy, false, isLive)
+            if why == "stop" or why == "range" or r == nil then break end
+            if r == "broke" or fgIdAt(hx, hy) == 0 then broke = true; break end
+        else
+            local r = tryBreak(hx, hy, false, true, 0.12, isLive)
+            if r == "broke" or fgIdAt(hx, hy) == 0 then broke = true; break end
+            if r == nil then break end
+            task.wait(0.18)
+        end
+    end
+    if not broke or not isLive() then releaseInput(); return false end
+
+    -- 2. Lewat ke baris tujuan (turun atau lompat naik)
+    local wasActive = AutoInput.active
+    AutoInput.active = true
+    local t0 = os.clock()
+    if goDown then
+        while isLive() and os.clock() - t0 < 1.8 do
+            local cur = playerState()
+            if not cur or cur.dead then break end
+            local cy = floor(cur.y - 0.475)
+            if cy >= hy + 1 and cur.grounded then break end
+            local dx = (hx + 0.5) - cur.x
+            AutoInput.left = dx < -0.15
+            AutoInput.right = dx > 0.15
+            AutoInput.jump = false
+            task.wait(0.03)
+        end
+    else
+        local jumped = false
+        while isLive() and os.clock() - t0 < 2.0 do
+            local cur = playerState()
+            if not cur or cur.dead then break end
+            local cy = floor(cur.y - 0.475)
+            if cy <= hy - 1 and cur.grounded then break end
+            if not jumped then
+                local dx = (hx + 0.5) - cur.x
+                if abs(dx) > 0.25 and cur.grounded then
+                    AutoInput.left = dx < 0
+                    AutoInput.right = dx > 0
+                    AutoInput.jump = false
+                else
+                    AutoInput.left, AutoInput.right = false, false
+                    AutoInput.jump = true
+                    jumped = true
+                end
+            else
+                -- Tahan lompat sampai kepala melewati atap hy, lalu geser ke samping untuk mendarat
+                AutoInput.jump = cur.y > hy + 0.15 and (cur.vy or 0) <= 0.4
+                if cur.y <= hy + 0.45 then
+                    AutoInput.right = side > 0
+                    AutoInput.left = side < 0
+                else
+                    AutoInput.left, AutoInput.right = false, false
+                end
+            end
+            task.wait(0.03)
+        end
+    end
+    releaseInput()
+    AutoInput.active = wasActive and isLive()
+    if not isLive() then return false end
+
+    -- 3. Pasang kembali block yang tadi dipecah
+    task.wait(0.12)
+    local placeId = (origId and invCount(origId) > 0) and origId
+        or (Build.BlockId and invCount(Build.BlockId) > 0 and Build.BlockId) or nil
+    if placeId and fgIdAt(hx, hy) == 0 then
+        local cur = playerState()
+        if cur and not overlapsPlayer(hx, hy, cur) then
+            local sent = sendSetTile("fg", hx, hy, placeId)
+            if sent then
+                if Refs.Inv then pcall(function() Refs.Inv:remove(placeId, 1) end) end
+                Build.Status = ("Pasang kembali %s (%d,%d)"):format(itemName(placeId), hx, hy)
+                task.wait(0.15)
+            end
+        end
+    end
+    return true
+end
+
 -- Jalan (A*) ke tempat yang menjangkau salah satu target.
 -- maxY = tempat berdiri tidak boleh lebih bawah dari ini, noSelf = jangan berdiri di tile target.
 -- Hasil: "move" | "nopath" | "wait"
@@ -10158,6 +10294,9 @@ function Build.goNear(targets, R, maxY, noSelf)
     setMoveStatus(("Cari jalan A* ke (%d,%d)"):format(f.x, f.y))
     local path = astar(sx, sy, goals, f.x, f.y, R, false)
     if not path then
+        if not Land.Stairs and abs(f.y - sy) >= 2 and Build.stepVertical(f.y) then
+            return "move"
+        end
         releaseInput()
         return "nopath"
     end
@@ -14056,6 +14195,20 @@ do (function()
     end)
 
     safe(function()
+        lShape:Toggle({
+            Title = "Pinggiran zig-zag (tangga kiri/kanan)",
+            Desc = "Aktif = ujung baris dibuka zig-zag untuk naik-turun | Mati = baris penuh, naik-turun otomatis pecah block lalu pasang lagi",
+            Value = Land.Stairs,
+            Callback = function(on)
+                Land.Stairs = on
+                Land.Cache = nil
+                Build.InfoAt = 0
+                Auto.resetReach()
+            end,
+        })
+    end)
+
+    safe(function()
         lShape:Button({
             Title = "Pakai posisi karakter sebagai pojok kiri-atas",
             Desc = "Berdiri di atas block pertama baris paling atas, lalu tekan (tangga kiri di sebelah kirinya)",
@@ -14133,8 +14286,9 @@ do (function()
                     local seed = Auto.seedOfBlock(Build.BlockId)
                     txt = table.concat({
                         "Status   : " .. (Build.Running and "JALAN" or "BERHENTI") .. " - " .. Build.Phase,
-                        (#rows > 0) and ("Bentuk   : %d baris (y %d-%d), x %d-%d, 1 kosong per baris, tangga kiri & kanan"):format(
-                            #rows, rows[1], rows[#rows], math.min(Land.X0, Land.X1), math.max(Land.X0, Land.X1))
+                        (#rows > 0) and ("Bentuk   : %d baris (y %d-%d), x %d-%d, 1 kosong per baris, %s"):format(
+                            #rows, rows[1], rows[#rows], math.min(Land.X0, Land.X1), math.max(Land.X0, Land.X1),
+                            Land.Stairs and "pinggiran zig-zag" or "baris penuh (naik-turun pecah & pasang lagi)")
                             or "Bentuk   : tidak ada baris yang muat (Y atas terlalu bawah)",
                         ("Block    : %s | punya %d | butuh %d%s"):format(Build.BlockId and itemName(Build.BlockId) or "-",
                             have, info.need, (info.need > have) and (" (kurang " .. (info.need - have) .. ")") or " (cukup)"),
