@@ -11488,12 +11488,12 @@ local gridSize = side * CELL + (side - 1) * GAP
 local Panel = Instance.new("Frame")
 Panel.Size = UDim2.fromOffset(gridSize + 20, gridSize + 96)
 Panel.Position = UDim2.fromOffset(20, 80)
-Panel.BackgroundColor3 = Color3.fromRGB(22, 22, 28)
+Panel.BackgroundColor3 = Color3.fromRGB(13, 17, 28)
 Panel.BorderSizePixel = 0
 Panel.Parent = GridGui
-Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
+Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 12)
 local pStroke = Instance.new("UIStroke", Panel)
-pStroke.Color = Color3.fromRGB(70, 70, 90)
+pStroke.Color = Color3.fromRGB(43, 52, 85)
 
 local Title = Instance.new("TextLabel")
 Title.Size = UDim2.new(1, -40, 0, 28)
@@ -11526,9 +11526,9 @@ GridHolder.Position = UDim2.fromOffset(10, 36)
 GridHolder.BackgroundTransparency = 1
 GridHolder.Parent = Panel
 
-local COLOR_OFF = Color3.fromRGB(48, 48, 60)
-local COLOR_ON = Color3.fromRGB(46, 160, 90)
-local COLOR_ME = Color3.fromRGB(60, 110, 220)
+local COLOR_OFF = Color3.fromRGB(26, 33, 54)
+local COLOR_ON = Color3.fromRGB(114, 137, 250)
+local COLOR_ME = Color3.fromRGB(45, 212, 160)
 local CellButtons = {}
 
 -- Grid dipakai untuk 2 hal: tile Auto Farm, atau tile break Pabrik
@@ -11744,15 +11744,32 @@ flyButton("▼", 40, function(v) Misc.DownHeld = v end)
 ---------------------------------------------------------------------
 -- Bahasa tersimpan dipakai langsung. Pilihan bahasa tidak menahan pembuatan menu.
 Session.Report("Membuat menu Zekio supreme")
+local midnightOk = false
+pcall(function()
+    if type(WindUI.AddTheme) == "function" then
+        WindUI:AddTheme({
+            Name = "MidnightZekio",
+            Accent = "#7289FA",
+            Dialog = "#0D111C",
+            Outline = "#2B3455",
+            Text = "#E6ECFF",
+            Placeholder = "#7A86A8",
+            Background = "#0D111C",
+            Button = "#1A2238",
+            Icon = "#9AA8D6",
+        })
+        midnightOk = true
+    end
+end)
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "Zekio supreme",
     Icon = "sprout",
-    Author = "v5.9.27 | Main",
+    Author = "v6.0 | Midnight",
     Folder = "KzoyzOpus",
-    Size = UDim2.fromOffset(640, 380),
-    Theme = "Dark",
-    Transparent = true,
-    SideBarWidth = 150,
+    Size = UDim2.fromOffset(660, 390),
+    Theme = midnightOk and "MidnightZekio" or "Dark",
+    Transparent = false,
+    SideBarWidth = 142,
     ToggleKey = Enum.KeyCode.Insert,  -- PC: tekan Insert untuk buka/tutup menu
 }))
 assert(Window, "WindUI tidak mengembalikan jendela menu")
@@ -11908,6 +11925,16 @@ addNumber(Box.FarmCtl, {
     Callback = function(v) State.CollectRadius = math.floor(v) end,
 })
 
+
+safe(function()
+    Box.FarmCtl:Button({
+        Title = "Buka Dashboard Midnight",
+        Desc = "Tampilan Dashboard modern + Mini HUD mengambang (statistik real-time, grafik, progress Dirt Farm)",
+        Callback = function()
+            if UI.DashGui then UI.DashGui.Enabled = not UI.DashGui.Enabled end
+        end,
+    })
+end)
 
 safe(function()
     Box.FarmCtl:Button({
@@ -16802,6 +16829,663 @@ do (function()
                     B.InvShown = invTxt
                     pcall(function() UI.BotInvParagraph:SetDesc(invTxt) end)
                 end
+            end
+            task.wait(1)
+        end
+    end)
+end)() end
+
+---------------------------------------------------------------------
+-- MIDNIGHT DASHBOARD & FLOATING MINI PILL HUD
+---------------------------------------------------------------------
+do (function()
+    local BG_MAIN   = Color3.fromRGB(13, 17, 28)
+    local BG_CARD   = Color3.fromRGB(21, 27, 46)
+    local BG_BTN    = Color3.fromRGB(27, 35, 61)
+    local BG_STOP   = Color3.fromRGB(45, 24, 42)
+    local BORDER    = Color3.fromRGB(43, 52, 85)
+    local BORDER_SM = Color3.fromRGB(35, 44, 71)
+    local ACCENT    = Color3.fromRGB(114, 137, 250)
+    local GREEN     = Color3.fromRGB(45, 212, 160)
+    local RED       = Color3.fromRGB(224, 82, 99)
+    local TEXT_HI   = Color3.fromRGB(235, 240, 255)
+    local TEXT_MID  = Color3.fromRGB(145, 158, 195)
+    local TEXT_DIM  = Color3.fromRGB(100, 114, 150)
+
+    local function fmtNum(n)
+        local str = tostring(math.floor(n or 0))
+        local neg = string.sub(str, 1, 1) == "-"
+        if neg then str = string.sub(str, 2) end
+        local out = str:reverse():gsub("(%d%d%d)", "%1."):reverse():gsub("^%.", "")
+        return (neg and "-" or "") .. out
+    end
+
+    local function fmtDur(sec)
+        sec = math.max(0, math.floor(sec or 0))
+        if sec >= 3600 then return ("%dh %dm"):format(sec // 3600, (sec % 3600) // 60) end
+        return ("%dm %ds"):format(sec // 60, sec % 60)
+    end
+
+    local function makeDraggable(handle, target)
+        local dragging, dragStart, startPos
+        handle.Active = true
+        handle.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1
+                or input.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                dragStart = input.Position
+                startPos = target.Position
+                input.Changed:Connect(function()
+                    if input.UserInputState == Enum.UserInputState.End then dragging = false end
+                end)
+            end
+        end)
+        table.insert(Connections, UserInputService.InputChanged:Connect(function(input)
+            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch) then
+                local d = input.Position - dragStart
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end))
+    end
+
+    -- ===== 1. FLOATING MINI PILL HUD =====
+    local MiniGui = newScreenGui("ZekioMiniHud")
+    MiniGui.Enabled = true
+    UI.MiniGui = MiniGui
+
+    local Pill = Instance.new("Frame")
+    Pill.Size = UDim2.fromOffset(238, 48)
+    Pill.Position = UDim2.fromOffset(24, 118)
+    Pill.BackgroundColor3 = Color3.fromRGB(15, 20, 35)
+    Pill.BorderSizePixel = 0
+    Pill.Parent = MiniGui
+    Instance.new("UICorner", Pill).CornerRadius = UDim.new(0, 14)
+    local pillStroke = Instance.new("UIStroke", Pill)
+    pillStroke.Color = BORDER
+    pillStroke.Thickness = 1.2
+    makeDraggable(Pill, Pill)
+
+    local Badge = Instance.new("Frame")
+    Badge.Size = UDim2.fromOffset(32, 32)
+    Badge.Position = UDim2.fromOffset(8, 8)
+    Badge.BackgroundColor3 = ACCENT
+    Badge.BorderSizePixel = 0
+    Badge.Parent = Pill
+    Instance.new("UICorner", Badge).CornerRadius = UDim.new(1, 0)
+    local bGrad = Instance.new("UIGradient", Badge)
+    bGrad.Color = ColorSequence.new(Color3.fromRGB(130, 110, 255), Color3.fromRGB(70, 120, 255))
+    local bLbl = Instance.new("TextLabel")
+    bLbl.Size = UDim2.fromScale(1, 1)
+    bLbl.BackgroundTransparency = 1
+    bLbl.Font = Enum.Font.GothamBold
+    bLbl.TextSize = 16
+    bLbl.TextColor3 = Color3.new(1, 1, 1)
+    bLbl.Text = "Z"
+    bLbl.Parent = Badge
+
+    local MiniTitle = Instance.new("TextLabel")
+    MiniTitle.Size = UDim2.fromOffset(92, 18)
+    MiniTitle.Position = UDim2.fromOffset(48, 7)
+    MiniTitle.BackgroundTransparency = 1
+    MiniTitle.Font = Enum.Font.GothamBold
+    MiniTitle.TextSize = 12
+    MiniTitle.TextXAlignment = Enum.TextXAlignment.Left
+    MiniTitle.TextTruncate = Enum.TextTruncate.AtEnd
+    MiniTitle.TextColor3 = TEXT_HI
+    MiniTitle.Text = "Zekio Idle"
+    MiniTitle.Parent = Pill
+
+    local MiniSub = Instance.new("TextLabel")
+    MiniSub.Size = UDim2.fromOffset(92, 15)
+    MiniSub.Position = UDim2.fromOffset(48, 25)
+    MiniSub.BackgroundTransparency = 1
+    MiniSub.Font = Enum.Font.Gotham
+    MiniSub.TextSize = 10
+    MiniSub.TextXAlignment = Enum.TextXAlignment.Left
+    MiniSub.TextTruncate = Enum.TextTruncate.AtEnd
+    MiniSub.TextColor3 = TEXT_MID
+    MiniSub.Text = "Siap jalan"
+    MiniSub.Parent = Pill
+
+    local function pillBtn(x, bg, fg, txt, sz, cb)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(28, 28)
+        b.Position = UDim2.fromOffset(x, 10)
+        b.BackgroundColor3 = bg
+        b.BorderSizePixel = 0
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = sz or 13
+        b.TextColor3 = fg
+        b.Text = txt
+        b.Parent = Pill
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+        local st = Instance.new("UIStroke", b)
+        st.Color = BORDER_SM
+        b.MouseButton1Click:Connect(cb)
+        return b
+    end
+
+    -- ===== 2. MIDNIGHT DASHBOARD WINDOW =====
+    local DashGui = newScreenGui("ZekioDashboard")
+    DashGui.Enabled = false
+    UI.DashGui = DashGui
+
+    local Dash = Instance.new("Frame")
+    Dash.Size = UDim2.fromOffset(650, 392)
+    Dash.AnchorPoint = Vector2.new(0.5, 0.5)
+    Dash.Position = UDim2.fromScale(0.5, 0.5)
+    Dash.BackgroundColor3 = BG_MAIN
+    Dash.BorderSizePixel = 0
+    Dash.Parent = DashGui
+    Instance.new("UICorner", Dash).CornerRadius = UDim.new(0, 14)
+    local dStroke = Instance.new("UIStroke", Dash)
+    dStroke.Color = BORDER
+    dStroke.Thickness = 1.3
+
+    -- Top Header
+    local Header = Instance.new("Frame")
+    Header.Size = UDim2.new(1, 0, 0, 50)
+    Header.BackgroundColor3 = Color3.fromRGB(16, 21, 36)
+    Header.BorderSizePixel = 0
+    Header.Parent = Dash
+    Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 14)
+    makeDraggable(Header, Dash)
+
+    local HBadge = Instance.new("Frame")
+    HBadge.Size = UDim2.fromOffset(30, 30)
+    HBadge.Position = UDim2.fromOffset(14, 10)
+    HBadge.BackgroundColor3 = ACCENT
+    HBadge.BorderSizePixel = 0
+    HBadge.Parent = Header
+    Instance.new("UICorner", HBadge).CornerRadius = UDim.new(0, 8)
+    local hGrad = Instance.new("UIGradient", HBadge)
+    hGrad.Color = ColorSequence.new(Color3.fromRGB(130, 110, 255), Color3.fromRGB(70, 120, 255))
+    local hBLbl = Instance.new("TextLabel")
+    hBLbl.Size = UDim2.fromScale(1, 1)
+    hBLbl.BackgroundTransparency = 1
+    hBLbl.Font = Enum.Font.GothamBold
+    hBLbl.TextSize = 15
+    hBLbl.TextColor3 = Color3.new(1, 1, 1)
+    hBLbl.Text = "Z"
+    hBLbl.Parent = HBadge
+
+    local HTitle = Instance.new("TextLabel")
+    HTitle.Size = UDim2.fromOffset(220, 18)
+    HTitle.Position = UDim2.fromOffset(52, 8)
+    HTitle.BackgroundTransparency = 1
+    HTitle.Font = Enum.Font.GothamBold
+    HTitle.TextSize = 14
+    HTitle.TextXAlignment = Enum.TextXAlignment.Left
+    HTitle.TextColor3 = TEXT_HI
+    HTitle.Text = "Zekio supreme  v6.0"
+    HTitle.Parent = Header
+
+    local HSub = Instance.new("TextLabel")
+    HSub.Size = UDim2.fromOffset(260, 15)
+    HSub.Position = UDim2.fromOffset(52, 27)
+    HSub.BackgroundTransparency = 1
+    HSub.Font = Enum.Font.Gotham
+    HSub.TextSize = 11
+    HSub.TextXAlignment = Enum.TextXAlignment.Left
+    HSub.TextColor3 = GREEN
+    HSub.Text = "● -  (0,0)  0 ms"
+    HSub.Parent = Header
+
+    local GemsPill = Instance.new("TextLabel")
+    GemsPill.Size = UDim2.fromOffset(100, 28)
+    GemsPill.Position = UDim2.new(1, -228, 0, 11)
+    GemsPill.BackgroundColor3 = BG_CARD
+    GemsPill.Font = Enum.Font.GothamBold
+    GemsPill.TextSize = 12
+    GemsPill.TextColor3 = TEXT_HI
+    GemsPill.Text = "◆ 0"
+    GemsPill.Parent = Header
+    Instance.new("UICorner", GemsPill).CornerRadius = UDim.new(1, 0)
+    Instance.new("UIStroke", GemsPill).Color = BORDER_SM
+
+    local function hdrBtn(rx, w, txt, cb)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(w, 28)
+        b.Position = UDim2.new(1, rx, 0, 11)
+        b.BackgroundColor3 = BG_BTN
+        b.BorderSizePixel = 0
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 11
+        b.TextColor3 = TEXT_HI
+        b.Text = txt
+        b.Parent = Header
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 8)
+        Instance.new("UIStroke", b).Color = BORDER_SM
+        b.MouseButton1Click:Connect(cb)
+        return b
+    end
+
+    hdrBtn(-120, 48, "Menu", function()
+        DashGui.Enabled = false
+        pcall(function() if Window and type(Window.Open) == "function" then Window:Open() end end)
+    end)
+    hdrBtn(-66, 28, "—", function() DashGui.Enabled = false end)
+    hdrBtn(-34, 28, "✕", function() DashGui.Enabled = false end)
+
+    -- Wire Mini Pill buttons now that DashGui exists
+    pillBtn(144, BG_STOP, RED, "■", 12, function()
+        if Guard and Guard.stopAll then Guard.stopAll() end
+        notify("Zekio supreme", "Semua aktivitas dihentikan", 3)
+    end)
+    pillBtn(176, BG_BTN, ACCENT, "◈", 14, function()
+        DashGui.Enabled = not DashGui.Enabled
+    end)
+    pillBtn(208, BG_BTN, TEXT_HI, "+", 16, function()
+        pcall(function()
+            if Window and type(Window.Toggle) == "function" then
+                Window:Toggle()
+            elseif Window and type(Window.Open) == "function" then
+                Window:Open()
+            end
+        end)
+    end)
+
+    -- Subheader (Session info + running count)
+    local SubBar = Instance.new("Frame")
+    SubBar.Size = UDim2.new(1, -28, 0, 22)
+    SubBar.Position = UDim2.fromOffset(14, 56)
+    SubBar.BackgroundTransparency = 1
+    SubBar.Parent = Dash
+
+    local SubLeft = Instance.new("TextLabel")
+    SubLeft.Size = UDim2.new(0.65, 0, 1, 0)
+    SubLeft.BackgroundTransparency = 1
+    SubLeft.Font = Enum.Font.GothamBold
+    SubLeft.TextSize = 13
+    SubLeft.TextXAlignment = Enum.TextXAlignment.Left
+    SubLeft.TextColor3 = TEXT_HI
+    SubLeft.Text = "Session stats"
+    SubLeft.Parent = SubBar
+
+    local SubRight = Instance.new("TextLabel")
+    SubRight.Size = UDim2.new(0.35, 0, 1, 0)
+    SubRight.Position = UDim2.new(0.65, 0, 0, 0)
+    SubRight.BackgroundTransparency = 1
+    SubRight.Font = Enum.Font.Gotham
+    SubRight.TextSize = 11
+    SubRight.TextXAlignment = Enum.TextXAlignment.Right
+    SubRight.TextColor3 = TEXT_MID
+    SubRight.Text = "0 active • 0m 0s"
+    SubRight.Parent = SubBar
+
+    -- Live Dirt Farm Progress Card (muncul saat Build.Running)
+    local DirtCard = Instance.new("Frame")
+    DirtCard.Size = UDim2.new(1, -28, 0, 62)
+    DirtCard.Position = UDim2.fromOffset(14, 82)
+    DirtCard.BackgroundColor3 = BG_CARD
+    DirtCard.BorderSizePixel = 0
+    DirtCard.Visible = false
+    DirtCard.Parent = Dash
+    Instance.new("UICorner", DirtCard).CornerRadius = UDim.new(0, 12)
+    Instance.new("UIStroke", DirtCard).Color = ACCENT
+
+    local DirtTitle = Instance.new("TextLabel")
+    DirtTitle.Size = UDim2.fromOffset(280, 18)
+    DirtTitle.Position = UDim2.fromOffset(14, 8)
+    DirtTitle.BackgroundTransparency = 1
+    DirtTitle.Font = Enum.Font.GothamBold
+    DirtTitle.TextSize = 13
+    DirtTitle.TextXAlignment = Enum.TextXAlignment.Left
+    DirtTitle.TextColor3 = TEXT_HI
+    DirtTitle.Text = "Dirt Farm • Running"
+    DirtTitle.Parent = DirtCard
+
+    local DirtDesc = Instance.new("TextLabel")
+    DirtDesc.Size = UDim2.fromOffset(380, 15)
+    DirtDesc.Position = UDim2.fromOffset(14, 26)
+    DirtDesc.BackgroundTransparency = 1
+    DirtDesc.Font = Enum.Font.Gotham
+    DirtDesc.TextSize = 11
+    DirtDesc.TextXAlignment = Enum.TextXAlignment.Left
+    DirtDesc.TextTruncate = Enum.TextTruncate.AtEnd
+    DirtDesc.TextColor3 = TEXT_MID
+    DirtDesc.Text = "-"
+    DirtDesc.Parent = DirtCard
+
+    local DirtBarBg = Instance.new("Frame")
+    DirtBarBg.Size = UDim2.new(1, -120, 0, 7)
+    DirtBarBg.Position = UDim2.fromOffset(14, 47)
+    DirtBarBg.BackgroundColor3 = Color3.fromRGB(30, 38, 62)
+    DirtBarBg.BorderSizePixel = 0
+    DirtBarBg.Parent = DirtCard
+    Instance.new("UICorner", DirtBarBg).CornerRadius = UDim.new(1, 0)
+
+    local DirtBarFill = Instance.new("Frame")
+    DirtBarFill.Size = UDim2.new(0, 0, 1, 0)
+    DirtBarFill.BackgroundColor3 = ACCENT
+    DirtBarFill.BorderSizePixel = 0
+    DirtBarFill.Parent = DirtBarBg
+    Instance.new("UICorner", DirtBarFill).CornerRadius = UDim.new(1, 0)
+
+    local DirtStopBtn = Instance.new("TextButton")
+    DirtStopBtn.Size = UDim2.fromOffset(82, 34)
+    DirtStopBtn.Position = UDim2.new(1, -94, 0.5, -17)
+    DirtStopBtn.BackgroundColor3 = BG_STOP
+    DirtStopBtn.BorderSizePixel = 0
+    DirtStopBtn.Font = Enum.Font.GothamBold
+    DirtStopBtn.TextSize = 12
+    DirtStopBtn.TextColor3 = RED
+    DirtStopBtn.Text = "Stop"
+    DirtStopBtn.Parent = DirtCard
+    Instance.new("UICorner", DirtStopBtn).CornerRadius = UDim.new(0, 10)
+    Instance.new("UIStroke", DirtStopBtn).Color = RED
+    DirtStopBtn.MouseButton1Click:Connect(function()
+        if Build.Running then Build.stop() end
+    end)
+
+    -- 8-Card Session Stats Grid (4 columns x 2 rows)
+    local GridFrame = Instance.new("Frame")
+    GridFrame.Size = UDim2.new(1, -28, 0, 198)
+    GridFrame.Position = UDim2.fromOffset(14, 84)
+    GridFrame.BackgroundTransparency = 1
+    GridFrame.Parent = Dash
+
+    local Cards = {}
+    local cardDefs = {
+        { key = "gems",   title = "Gems",            color = GREEN },
+        { key = "broken", title = "Blocks broken",   color = ACCENT },
+        { key = "placed", title = "Blocks placed",   color = ACCENT },
+        { key = "drops",  title = "Drops collected", color = ACCENT },
+        { key = "harv",   title = "Trees harvested", color = GREEN },
+        { key = "plant",  title = "Seeds planted",   color = ACCENT },
+        { key = "blocks", title = "Block in bag",    color = ACCENT },
+        { key = "seeds",  title = "Seeds in bag",    color = ACCENT },
+    }
+    local cw, ch, gap = 148, 92, 10
+    for idx, def in ipairs(cardDefs) do
+        local col = (idx - 1) % 4
+        local row = math.floor((idx - 1) / 4)
+        local card = Instance.new("Frame")
+        card.Size = UDim2.fromOffset(cw, ch)
+        card.Position = UDim2.fromOffset(col * (cw + gap), row * (ch + gap))
+        card.BackgroundColor3 = BG_CARD
+        card.BorderSizePixel = 0
+        card.Parent = GridFrame
+        Instance.new("UICorner", card).CornerRadius = UDim.new(0, 12)
+        Instance.new("UIStroke", card).Color = BORDER_SM
+
+        local tLbl = Instance.new("TextLabel")
+        tLbl.Size = UDim2.new(1, -18, 0, 15)
+        tLbl.Position = UDim2.fromOffset(10, 8)
+        tLbl.BackgroundTransparency = 1
+        tLbl.Font = Enum.Font.Gotham
+        tLbl.TextSize = 11
+        tLbl.TextXAlignment = Enum.TextXAlignment.Left
+        tLbl.TextColor3 = TEXT_MID
+        tLbl.Text = def.title
+        tLbl.Parent = card
+
+        local vLbl = Instance.new("TextLabel")
+        vLbl.Size = UDim2.new(1, -18, 0, 24)
+        vLbl.Position = UDim2.fromOffset(10, 24)
+        vLbl.BackgroundTransparency = 1
+        vLbl.Font = Enum.Font.GothamBold
+        vLbl.TextSize = 19
+        vLbl.TextXAlignment = Enum.TextXAlignment.Left
+        vLbl.TextColor3 = TEXT_HI
+        vLbl.Text = "0"
+        vLbl.Parent = card
+
+        local sLbl = Instance.new("TextLabel")
+        sLbl.Size = UDim2.fromOffset(80, 14)
+        sLbl.Position = UDim2.fromOffset(10, 50)
+        sLbl.BackgroundTransparency = 1
+        sLbl.Font = Enum.Font.Gotham
+        sLbl.TextSize = 10
+        sLbl.TextXAlignment = Enum.TextXAlignment.Left
+        sLbl.TextColor3 = (def.key == "gems") and GREEN or TEXT_DIM
+        sLbl.Text = "0/hr"
+        sLbl.Parent = card
+
+        -- 8-bar sparkline mini chart
+        local bars = {}
+        for bi = 1, 8 do
+            local bar = Instance.new("Frame")
+            bar.AnchorPoint = Vector2.new(0, 1)
+            bar.Size = UDim2.fromOffset(7, 3)
+            bar.Position = UDim2.new(1, -(8 - bi + 1) * 9 - 4, 1, -8)
+            bar.BackgroundColor3 = def.color
+            bar.BackgroundTransparency = 0.25
+            bar.BorderSizePixel = 0
+            bar.Parent = card
+            Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 2)
+            bars[bi] = bar
+        end
+        Cards[def.key] = { val = vLbl, sub = sLbl, bars = bars, hist = { 0, 0, 0, 0, 0, 0, 0, 0 } }
+    end
+
+    -- Bottom Footer Card (Top collected + Ref status dots + 3 buttons)
+    local Foot = Instance.new("Frame")
+    Foot.Size = UDim2.new(1, -28, 0, 92)
+    Foot.Position = UDim2.new(0, 14, 1, -104)
+    Foot.BackgroundColor3 = BG_CARD
+    Foot.BorderSizePixel = 0
+    Foot.Parent = Dash
+    Instance.new("UICorner", Foot).CornerRadius = UDim.new(0, 12)
+    Instance.new("UIStroke", Foot).Color = BORDER_SM
+
+    local TopLbl = Instance.new("TextLabel")
+    TopLbl.Size = UDim2.new(1, -20, 0, 16)
+    TopLbl.Position = UDim2.fromOffset(12, 8)
+    TopLbl.BackgroundTransparency = 1
+    TopLbl.Font = Enum.Font.Gotham
+    TopLbl.TextSize = 11
+    TopLbl.TextXAlignment = Enum.TextXAlignment.Left
+    TopLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    TopLbl.TextColor3 = TEXT_MID
+    TopLbl.Text = "Top collected  -"
+    TopLbl.Parent = Foot
+
+    local RefLbl = Instance.new("TextLabel")
+    RefLbl.Size = UDim2.new(1, -20, 0, 16)
+    RefLbl.Position = UDim2.fromOffset(12, 26)
+    RefLbl.BackgroundTransparency = 1
+    RefLbl.Font = Enum.Font.GothamBold
+    RefLbl.TextSize = 11
+    RefLbl.TextXAlignment = Enum.TextXAlignment.Left
+    RefLbl.RichText = true
+    RefLbl.TextColor3 = TEXT_MID
+    RefLbl.Text = ""
+    RefLbl.Parent = Foot
+
+    local function footBtn(i, txt, cb)
+        local bw = 194
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(bw, 34)
+        b.Position = UDim2.fromOffset(12 + (i - 1) * (bw + 8), 48)
+        b.BackgroundColor3 = BG_BTN
+        b.BorderSizePixel = 0
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.TextColor3 = TEXT_HI
+        b.Text = txt
+        b.Parent = Foot
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 10)
+        Instance.new("UIStroke", b).Color = BORDER
+        b.MouseButton1Click:Connect(cb)
+        return b
+    end
+
+    footBtn(1, "Rescan refs", function()
+        task.spawn(function()
+            pcall(findRefs)
+            pcall(findDropRefs)
+            pcall(Auto.findTreeRefs)
+            notify("Zekio supreme", "Rescan referensi selesai", 3)
+        end)
+    end)
+    footBtn(2, "Reset stats", function()
+        if Stats and Stats.reset then Stats.reset() end
+        for _, c in pairs(Cards) do
+            for i = 1, 8 do c.hist[i] = 0 end
+        end
+        notify("Zekio supreme", "Statistik sesi direset", 3)
+    end)
+    footBtn(3, "Send to Discord", function()
+        if Hook and Hook.send and Stats and Stats.text then
+            Hook.send("report", "Laporan statistik\n```\n" .. Stats.text() .. "\n```")
+            notify("Discord", "Laporan dikirim ke Discord", 3)
+        else
+            notify("Discord", "Atur Webhook di tab Discord dulu", 3)
+        end
+    end)
+
+    local function pushSpark(card, val)
+        local h = card.hist
+        table.remove(h, 1)
+        h[8] = val
+        local mx = 1
+        for i = 1, 8 do if h[i] > mx then mx = h[i] end end
+        for i = 1, 8 do
+            local px = math.max(3, math.floor((h[i] / mx) * 26))
+            card.bars[i].Size = UDim2.fromOffset(7, px)
+        end
+    end
+
+    local function refDot(label, ok)
+        local col = ok and "#2DD4A0" or "#E05263"
+        return ('<font color="%s">●</font> %s'):format(col, label)
+    end
+
+    -- Update Loop (1 Hz, ringan!)
+    task.spawn(function()
+        while alive() do
+            local wn = Guard.worldName()
+            local px, py = Auto.here()
+            local pingMs = 0
+            pcall(function() pingMs = math.floor(LocalPlayer:GetNetworkPing() * 1000) end)
+
+            -- Hitung fitur aktif & update Mini Pill HUD
+            local activeCount = 0
+            if State.Running and not State.Override then activeCount += 1 end
+            if Pabrik.Running then activeCount += 1 end
+            if Build.Running then activeCount += 1 end
+            if Clear.Running then activeCount += 1 end
+            if Farmer.Running then activeCount += 1 end
+            if Splice.Running then activeCount += 1 end
+            if Vend.Running then activeCount += 1 end
+            if Auto.Storage and Auto.Storage.Running then activeCount += 1 end
+            if Auto.Bot and Auto.Bot.Role ~= "Mati" then activeCount += 1 end
+
+            local miniT, miniS = "Zekio Idle", ("%s (%d,%d)"):format(wn ~= "" and wn or "-", px or 0, py or 0)
+            local dirtPct, dirtRowsTxt, dirtDone = 0, "", 0
+            if Build.Running then
+                local info = Build.Info
+                local rows = Auto.landRows()
+                if info and (info.total or 0) > 0 then
+                    dirtPct = math.floor((info.done or 0) * 100 / math.max(1, info.total))
+                    dirtDone = info.done or 0
+                end
+                dirtRowsTxt = ("%d rows"):format(#rows)
+                miniT = ("Dirt Farm %d%%"):format(dirtPct)
+                miniS = Build.Phase or dirtRowsTxt
+            elseif Pabrik.Running then
+                miniT = "Pabrik #" .. tostring(Pabrik.Session or 1)
+                miniS = tostring(Pabrik.Phase or "JALAN")
+            elseif State.Running then
+                miniT = "Auto Farm"
+                miniS = ("brk %d • %dms"):format(State.Broken or 0, pingMs)
+            elseif Auto.Storage and Auto.Storage.Running then
+                miniT = "Storage"
+                miniS = tostring(Auto.Storage.Phase or "COLLECT")
+            elseif Vend.Running then
+                miniT = "Vending"
+                miniS = tostring(Vend.Mode or "-")
+            elseif Farmer.Running then
+                miniT = "Farmer"
+                miniS = ("panen %d"):format(Farmer.Harvested or 0)
+            elseif Clear.Running then
+                miniT = "Clear World"
+                miniS = ("sisa %d"):format(Clear.Remaining or 0)
+            end
+            MiniTitle.Text = miniT
+            MiniSub.Text = miniS
+
+            -- Update Dashboard hanya saat terbuka (hemat CPU/FPS)
+            if DashGui.Enabled then
+                HSub.Text = ("● %s   (%d,%d)   %d ms"):format(wn ~= "" and wn or "-", px or 0, py or 0, pingMs)
+                local g = Stats.gemsNow and Stats.gemsNow() or nil
+                if g and not Stats.Gems0 then Stats.Gems0 = g end
+                GemsPill.Text = "◆ " .. (g and fmtNum(g) or "-")
+                local elapsed = os.clock() - (Stats.T0 or os.clock())
+                local hours = math.max(elapsed / 3600, 1 / 3600)
+                SubRight.Text = ("%d active • session %s"):format(activeCount, fmtDur(elapsed))
+
+                -- Dirt Farm live banner
+                if Build.Running then
+                    DirtCard.Visible = true
+                    GridFrame.Position = UDim2.fromOffset(14, 152)
+                    Dash.Size = UDim2.fromOffset(650, 460)
+                    DirtTitle.Text = ("Dirt Farm  %d%%  •  %s"):format(dirtPct, tostring(Build.Phase or "Running"))
+                    DirtDesc.Text = ("%d done  |  %s"):format(dirtDone, tostring(Build.Status or "-"))
+                    DirtBarFill.Size = UDim2.new(math.clamp(dirtPct / 100, 0, 1), 0, 1, 0)
+                else
+                    DirtCard.Visible = false
+                    GridFrame.Position = UDim2.fromOffset(14, 84)
+                    Dash.Size = UDim2.fromOffset(650, 392)
+                end
+
+                local base = Stats.Base or {}
+                local dGems = (g and Stats.Gems0) and (g - Stats.Gems0) or 0
+                local dBrk  = (State.Broken or 0) - (base.broken or 0)
+                local dPlc  = (State.Placed or 0) - (base.placed or 0)
+                local dCol  = (State.Collected or 0) - (base.collected or 0)
+                local dHarv = (Farmer.Harvested or 0) + (Pabrik.Harvested or 0) - (base.harvested or 0)
+                local dPlnt = (Farmer.Planted or 0) + (Pabrik.Planted or 0) - (base.planted or 0)
+                local selBlk = State.SelectedId or Pabrik.BlockId or Build.BlockId
+                local selSd  = Pabrik.SeedId or (selBlk and Auto.seedOfBlock(selBlk))
+                local nBlk   = selBlk and invCount(selBlk) or 0
+                local nSd    = selSd and invCount(selSd) or 0
+
+                Cards.gems.val.Text   = g and fmtNum(g) or "-"
+                Cards.gems.sub.Text   = ("%s%s • %s/hr"):format(dGems >= 0 and "+" or "", fmtNum(dGems), fmtNum(dGems / hours))
+                Cards.broken.val.Text = fmtNum(dBrk)
+                Cards.broken.sub.Text = fmtNum(dBrk / hours) .. "/hr"
+                Cards.placed.val.Text = fmtNum(dPlc)
+                Cards.placed.sub.Text = fmtNum(dPlc / hours) .. "/hr"
+                Cards.drops.val.Text  = fmtNum(dCol)
+                Cards.drops.sub.Text  = fmtNum(dCol / hours) .. "/hr"
+                Cards.harv.val.Text   = fmtNum(dHarv)
+                Cards.harv.sub.Text   = fmtNum(dHarv / hours) .. "/hr"
+                Cards.plant.val.Text  = fmtNum(dPlnt)
+                Cards.plant.sub.Text  = fmtNum(dPlnt / hours) .. "/hr"
+                Cards.blocks.val.Text = fmtNum(nBlk)
+                Cards.blocks.sub.Text = selBlk and itemName(selBlk) or "no block"
+                Cards.seeds.val.Text  = fmtNum(nSd)
+                Cards.seeds.sub.Text  = selSd and itemName(selSd) or "no seed"
+
+                pushSpark(Cards.gems, math.max(0, dGems))
+                pushSpark(Cards.broken, math.max(0, dBrk))
+                pushSpark(Cards.placed, math.max(0, dPlc))
+                pushSpark(Cards.drops, math.max(0, dCol))
+                pushSpark(Cards.harv, math.max(0, dHarv))
+                pushSpark(Cards.plant, math.max(0, dPlnt))
+                pushSpark(Cards.blocks, nBlk)
+                pushSpark(Cards.seeds, nSd)
+
+                -- Top collected
+                local top = {}
+                for id, n in pairs(Stats.Items or {}) do top[#top + 1] = { id = id, n = n } end
+                table.sort(top, function(a, b) return a.n > b.n end)
+                local tops = {}
+                for i = 1, math.min(4, #top) do tops[i] = itemName(top[i].id) .. " ×" .. fmtNum(top[i].n) end
+                TopLbl.Text = "Top collected   " .. (#tops > 0 and table.concat(tops, "  •  ") or "-")
+
+                -- 6 Ref status dots
+                RefLbl.Text = table.concat({
+                    refDot("World", Refs.World ~= nil),
+                    refDot("Inventory", Refs.inventoryOK(Refs.Inv)),
+                    refDot("State", Refs.State ~= nil),
+                    refDot("Punch", type(Refs.Punch) == "function"),
+                    refDot("Drops", Drops.list ~= nil),
+                    refDot("Trees", Refs.Trees ~= nil),
+                }, "    ")
             end
             task.wait(1)
         end
