@@ -2467,8 +2467,8 @@ local function canBreak(id)
     return h == nil or h > 0
 end
 
--- Game abaikan pukulan ke tile yang baru di-place (< 0.28 detik)
-local PLACE_GUARD = 0.28
+-- Game abaikan pukulan ke tile yang baru di-place (< 0.25 detik)
+local PLACE_GUARD = 0.25
 
 -- Place 1 tile kalau kosong. Hasil: "place" / "habis" / nil
 local function tryPlace(x, y)
@@ -3688,6 +3688,204 @@ local function farmLoop(runId)
         local tiles = {}
         for _, o in ipairs(sortedOffsets()) do tiles[#tiles + 1] = { x = px + o.dx, y = py + o.dy } end
 
+        local fastPlace = (State.FarmStyle == "Break langsung pasang")
+
+        -- ===== MODE TURBO PIPELINE (Break langsung pasang, nonstop tanpa jeda antar siklus) =====
+        if fastPlace and doPlace and doBreak then
+            State.WorkReason, State.WaitingDrops = nil, false
+            local acted, outOfBlock = false, false
+            local K = math.clamp(math.floor(State.MultiTarget or 1), 1, 5)
+            local cursor = 1
+            local tries = {}
+
+            local function remoteCollectNear()
+                if not (State.AutoCollect or State.Override) or State.CollectMode ~= "Remote" or not Drops.list then return end
+                local s = playerState()
+                if not s or s.dead then return end
+                local R = (State.CollectRadius or 3) + 0.2
+                local now = os.clock()
+                local queued = 0
+                for _, d in ipairs(Drops.snapshot()) do
+                    if queued >= 3 or Drops.pool().busy >= 4 then break end
+                    if d.n > 0 and not d.display and canTry(d, now) and Drops.room(d.id) > 0
+                        and math.abs(d.x - s.x) <= R and math.abs(d.y - (s.y - 0.475)) <= R then
+                        queued += 1
+                        task.spawn(takeDrop, d)
+                    end
+                end
+            end
+
+            local function fillEmpty()
+                if outOfBlock then return true end
+                for _, t in ipairs(tiles) do
+                    if not live() then return false end
+                    local key = t.x .. "," .. t.y
+                    if pendingBg[key] and (tileAt("fg", t.x, t.y) ~= 0 or not canBreak(tileAt("bg", t.x, t.y))) then
+                        pendingBg[key] = nil
+                    end
+                    if not pendingBg[key] and tileAt("fg", t.x, t.y) == 0 then
+                        local r, why = tryPlace(t.x, t.y)
+                        if not live() then return false end
+                        if why == "place-error" then stopFarm(State.LastAction); return false end
+                        if r == "habis" then outOfBlock = true; break end
+                        if r == "place" then
+                            acted = true
+                            tries[key] = 0
+                        end
+                    end
+                end
+                return true
+            end
+
+            local function instantRefill(tx, ty)
+                if outOfBlock or not live() then return true end
+                local key = tx .. "," .. ty
+                if pendingBg[key] then return true end
+                local pr, pwhy = tryPlace(tx, ty)
+                if not live() then return false end
+                if pwhy == "place-error" then stopFarm(State.LastAction); return false end
+                if pr == "habis" then outOfBlock = true end
+                if pr == "place" then
+                    acted = true
+                    tries[key] = 0
+                end
+                return true
+            end
+
+            while live() do
+                -- Pastikan pemain tidak bergeser dari posisi farm
+                local cpx, cpy = getPlayerTile()
+                if not cpx then stopFarm("Karakter tidak ditemukan (keluar world?)"); return end
+                if cpx ~= px or cpy ~= py then break end
+
+                -- 1. Langsung isi semua tile kosong tanpa delay
+                if not fillEmpty() then return end
+
+                -- 2. Kumpulkan tile yang siap dipukul (prioritas yang sudah lewat PLACE_GUARD)
+                local now = os.clock()
+                local readyList, coolingList = {}, {}
+                local nT = #tiles
+                for step = 0, nT - 1 do
+                    local idx = ((cursor - 1 + step) % nT) + 1
+                    local t = tiles[idx]
+                    if breakableAt(t.x, t.y) then
+                        local key = t.x .. "," .. t.y
+                        local placedT = PlacedAt[key]
+                        if not placedT or (now - placedT) >= PLACE_GUARD then
+                            readyList[#readyList + 1] = { x = t.x, y = t.y, idx = idx, key = key }
+                        else
+                            coolingList[#coolingList + 1] = { x = t.x, y = t.y, idx = idx, key = key, wait = PLACE_GUARD - (now - placedT) }
+                        end
+                    end
+                end
+
+                if #readyList == 0 and #coolingList == 0 then
+                    -- Semua tile kosong & block habis -> keluar loop untuk Auto Ambil / stop
+                    break
+                end
+
+                if #readyList == 0 then
+                    -- Semua tile baru saja di-place: tunggu sisa PLACE_GUARD terpendek saja
+                    local minW = coolingList[1].wait
+                    for i = 2, #coolingList do
+                        if coolingList[i].wait < minW then minW = coolingList[i].wait end
+                    end
+                    task.wait(math.max(0.015, minW))
+                    continue
+                end
+
+                -- 3. Pilih target pukulan (Rayman line atau hingga K tile sekaligus)
+                local hits, rayDir
+                if K > 1 and raymanOn() then hits, rayDir = raymanLine(px, py, readyList) end
+                if not rayDir then
+                    hits = {}
+                    for i = 1, math.min(K, #readyList) do hits[i] = readyList[i] end
+                end
+                cursor = (hits[#hits].idx % nT) + 1
+
+                local gap = ((State.Override and State.Override.breakMs) or State.BreakMs) / 1000
+                local t0, hit = os.clock(), false
+                if rayDir then raymanAct(rayDir) end
+                for i, a in ipairs(hits) do
+                    if not live() then break end
+                    if i > 1 then task.wait(rayDir and 0.03 or 0.012) end
+                    if not live() then break end
+                    local fg0, bg0 = tileAt("fg", a.x, a.y), tileAt("bg", a.x, a.y)
+                    if fg0 == nil or (fg0 == 0 and (not State.BreakBackground or bg0 == 0 or not canBreak(bg0))) then
+                        a.done = true
+                        if not instantRefill(a.x, a.y) then return end
+                    else
+                        local layer0 = (fg0 ~= 0) and "fg" or "bg"
+                        local id0 = (layer0 == "fg") and fg0 or bg0
+                        a.layer, a.id = layer0, id0
+                        local r, why = tryBreak(a.x, a.y, nil, true, nil, live)
+                        if not live() then break end
+                        if why == "native-missing" or why == "punch-error" then
+                            stopFarm(State.LastAction); return
+                        end
+                        if r or why == "punch-rejected" then
+                            tries[a.key] = (tries[a.key] or 0) + 1
+                            hit = true
+                            acted = acted or r ~= nil
+                        end
+                        if r == "broke" then
+                            a.done = true
+                            tries[a.key] = 0
+                            pendingBg[a.key] = State.BreakBackground and tileAt("fg", a.x, a.y) == 0
+                                and canBreak(tileAt("bg", a.x, a.y)) or nil
+                            remoteCollectNear()
+                            if not instantRefill(a.x, a.y) then return end
+                        elseif (tries[a.key] or 0) >= 80 then
+                            stopFarm(("Tile (%d,%d) belum berubah setelah %d percobaan. %s")
+                                :format(a.x, a.y, tries[a.key], State.LastAction))
+                            return
+                        end
+                    end
+                end
+
+                -- 4. Tunggu jeda pukulan sambil langsung mendeteksi tile hancur & langsung pasang lagi
+                if hit then
+                    local waitGap = gap
+                    if rayDir then waitGap = math.max(waitGap, 0.15) end
+                    local untilAt = t0 + waitGap
+                    while live() and os.clock() < untilAt do
+                        for _, a in ipairs(hits) do
+                            if not a.done and a.layer and a.id and tileAt(a.layer, a.x, a.y) ~= a.id then
+                                a.done = true
+                                tries[a.key] = 0
+                                Drops.brokeAt[a.key] = os.clock()
+                                State.Broken += 1
+                                pendingBg[a.key] = State.BreakBackground and tileAt("fg", a.x, a.y) == 0
+                                    and canBreak(tileAt("bg", a.x, a.y)) or nil
+                                remoteCollectNear()
+                                if not instantRefill(a.x, a.y) then return end
+                            end
+                        end
+                        task.wait(0.015)
+                    end
+                end
+
+                if live() and os.clock() - lastStatus >= 1 then
+                    lastStatus = os.clock()
+                    updateStatus()
+                end
+            end
+
+            if not State.Running or not alive() or State.RunId ~= runId then break end
+            if State.DropPause then continue end
+            if outOfBlock or (farmBlock() and invCount(farmBlock()) <= 0) then
+                local sel = farmBlock()
+                if not State.Override and sel and Pabrik.AutoTake and not Pabrik.DropActive
+                    and os.clock() >= (State.TakeOffUntil or 0) and Pabrik.takeBlockForFarm then
+                    Pabrik.takeBlockForFarm(sel)
+                    return
+                end
+                stopFarm("Block " .. itemName(sel) .. " habis")
+                return
+            end
+            continue
+        end
+
         if doBreak then
             local safe, reason = Drops.prepareWork(tiles, px, py, live)
             State.WorkReason, State.WaitingDrops = reason, #safe == 0
@@ -3704,7 +3902,6 @@ local function farmLoop(runId)
         end
 
         local acted, outOfBlock = false, false
-        local fastPlace = (State.FarmStyle == "Break langsung pasang")
         local function instantPlace(ax, ay)
             if not (fastPlace and doPlace and not outOfBlock and live()) then return true end
             local key = ax .. "," .. ay
@@ -11851,12 +12048,31 @@ end)
 safe(function()
     SpeedTab:Dropdown({
         Title = "Mode pasang block",
-        Desc = "Normal = place semua lalu break | Break langsung pasang = begitu hancur langsung pasang block tanpa delay",
+        Desc = "Normal = place semua lalu break | Break langsung pasang = turbo nonstop, begitu hancur langsung pasang tanpa jeda",
         Values = { "Normal", "Break langsung pasang" },
         Value = State.FarmStyle,
         Callback = function(v)
             if type(v) == "table" then v = v[1] end
             if v == "Normal" or v == "Break langsung pasang" then State.FarmStyle = v end
+        end,
+    })
+end)
+
+safe(function()
+    SpeedTab:Button({
+        Title = "Preset 3 Tile Atas (Turbo)",
+        Desc = "Otomatis atur Grid ke 3 tile di atas kepala (-1,-1 | 0,-1 | 1,-1) + Mode Break langsung pasang + Multi target 3",
+        Callback = function()
+            table.clear(State.Offsets)
+            State.Offsets["-1,-1"] = true
+            State.Offsets["0,-1"] = true
+            State.Offsets["1,-1"] = true
+            State.FarmStyle = "Break langsung pasang"
+            State.MultiTarget = 3
+            State.AfterBreakMs = 0
+            if UI.GridMode == "farm" and UI.setGridMode then UI.setGridMode("farm") end
+            updateStatus()
+            notify("Auto Farm", "Preset 3 Tile Atas Turbo aktif! Tinggal nyalakan Auto Farm", 4)
         end,
     })
 end)
