@@ -442,6 +442,7 @@ end)()
 local State = {
     Running = false,
     Mode = "Place + Break",       -- "Place + Break" | "Break saja" | "Place saja"
+    FarmStyle = "Normal",         -- "Normal" | "Break langsung pasang"
     PlaceMs = 250,                -- jeda setelah tiap place
     BreakMs = 220,                -- jeda tiap pukulan (normal 220)
     AfterBreakMs = 0,             -- jeda setelah block hancur (0 = langsung lanjut)
@@ -1593,7 +1594,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
 end)() end
 
 Config.add("Farm", State, {
-    "Mode", "PlaceMs", "BreakMs", "AfterBreakMs", "HitsOverride", "SelectedId", "Offsets",
+    "Mode", "FarmStyle", "PlaceMs", "BreakMs", "AfterBreakMs", "HitsOverride", "SelectedId", "Offsets",
     "CalibX", "CalibY", "AntiAfk", "MutePunch", "Visual", "LiteMode", "AutoCollect", "MultiTarget",
     "CollectAround", "CollectRadius", "CollectMode",
     "SeedDropAt", "SeedKeep", "FarmX", "FarmY", "FarmWorld",
@@ -3703,6 +3704,18 @@ local function farmLoop(runId)
         end
 
         local acted, outOfBlock = false, false
+        local fastPlace = (State.FarmStyle == "Break langsung pasang")
+        local function instantPlace(ax, ay)
+            if not (fastPlace and doPlace and not outOfBlock and live()) then return true end
+            local key = ax .. "," .. ay
+            if pendingBg[key] then return true end
+            local pr, pwhy = tryPlace(ax, ay)
+            if not live() then return false end
+            if pwhy == "place-error" then stopFarm(State.LastAction); return false end
+            if pr == "habis" then outOfBlock = true end
+            if pr == "place" then acted = true end
+            return true
+        end
         if doPlace then
             for _, t in ipairs(tiles) do
                 if not live() then break end
@@ -3712,12 +3725,17 @@ local function farmLoop(runId)
                 end
                 -- Finish a background layer after collecting the foreground
                 -- rewards, before placing the next foreground block on it.
-                if not pendingBg[key] and (not doBreak or Drops.tileReady(t)) then
+                if not pendingBg[key] and (fastPlace or not doBreak or Drops.tileReady(t)) then
                     local r, why = tryPlace(t.x, t.y)
                     if not live() then break end
                     if why == "place-error" then stopFarm(State.LastAction); return end
                     if r == "habis" then outOfBlock = true; break end
-                    if r == "place" then acted = true; if not waitMs(State.PlaceMs, runId) then break end end
+                    if r == "place" then
+                        acted = true
+                        if not fastPlace then
+                            if not waitMs(State.PlaceMs, runId) then break end
+                        end
+                    end
                 end
             end
         end
@@ -3767,6 +3785,7 @@ local function farmLoop(runId)
                             local key = a.x .. "," .. a.y
                             pendingBg[key] = State.BreakBackground and tileAt("fg", a.x, a.y) == 0
                                 and canBreak(tileAt("bg", a.x, a.y)) or nil
+                            if not instantPlace(a.x, a.y) then return end
                         elseif a.n >= 80 then
                             stopFarm(("Tile (%d,%d) belum berubah setelah %d percobaan. %s")
                                 :format(a.x, a.y, a.n, State.LastAction))
@@ -3793,6 +3812,7 @@ local function farmLoop(runId)
                                     State.Broken += 1
                                     pendingBg[key] = State.BreakBackground and tileAt("fg", a.x, a.y) == 0
                                         and canBreak(tileAt("bg", a.x, a.y)) or nil
+                                    if not instantPlace(a.x, a.y) then return end
                                 else
                                     allDone = false
                                 end
@@ -11825,6 +11845,19 @@ safe(function()
         Values = { "Place + Break", "Break saja", "Place saja" },
         Value = State.Mode,
         Callback = function(opt) State.Mode = opt end,
+    })
+end)
+
+safe(function()
+    SpeedTab:Dropdown({
+        Title = "Mode pasang block",
+        Desc = "Normal = place semua lalu break | Break langsung pasang = begitu hancur langsung pasang block tanpa delay",
+        Values = { "Normal", "Break langsung pasang" },
+        Value = State.FarmStyle,
+        Callback = function(v)
+            if type(v) == "table" then v = v[1] end
+            if v == "Normal" or v == "Break langsung pasang" then State.FarmStyle = v end
+        end,
     })
 end)
 
