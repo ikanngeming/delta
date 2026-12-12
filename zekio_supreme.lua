@@ -12165,6 +12165,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         if Splice.Running and Splice.stop then Splice.stop() end
         if Vend.Running and Vend.stop then Vend.stop() end
         if Auto.Storage and Auto.Storage.Running and Auto.Storage.stop then Auto.Storage.stop() end
+        if Auto.Bot and Auto.Bot.stopWork then Auto.Bot.stopWork() end
         if Spam.On then
             Spam.On = false
             if UI.SpamToggle then pcall(function() UI.SpamToggle:Set(false) end) end
@@ -15664,6 +15665,772 @@ do (function()
                 if UI.StorageStatus and txt ~= S.Shown then
                     S.Shown = txt
                     pcall(function() UI.StorageStatus:SetDesc(txt) end)
+                end
+            end
+            task.wait(1)
+        end
+    end)
+end)() end
+
+---------------------------------------------------------------------
+-- BOT CONTROL: Sistem Multi-Akun (Master mengendalikan Akun Alt/Bot)
+-- Mendukung: Break & Place, Auto Collect, Jalan/Pindah World,
+-- serta Akses & Drop Inventory Bot (via Chat World + File Sync lokal)
+---------------------------------------------------------------------
+Auto.Bot = {
+    Role = "Mati",          -- "Mati" | "Master" | "Bot"
+    Pin = "1234",           -- PIN keamanan agar pemain lain tidak bisa kendalikan bot
+    MasterName = "",        -- (khusus Bot) whitelist username Master (kosong = terima semua yg pakai PIN benar)
+    Target = "SEMUA",       -- (khusus Master) "SEMUA" atau nama 1 bot tertentu
+    FarmMode = "Place + Break",
+    WorldInput = "",
+    DropItemId = 0,
+    DropQty = 0,            -- 0 = drop semua jumlah item tersebut
+    -- Runtime
+    Peers = {},             -- [botName] = { world, x, y, status, seenAt, inv = { [id]=n } }
+    Collecting = false,
+    CollectRunId = 0,
+    LastLog = "-",
+    Shown = nil,
+    InvShown = nil,
+    PeerSig = nil,
+    InvSig = nil,
+    LastCmdId = 0,
+}
+
+Config.add("Bot", Auto.Bot, {
+    "Role", "Pin", "MasterName", "Target", "FarmMode", "WorldInput", "DropItemId", "DropQty",
+})
+
+do (function()
+    local B = Auto.Bot
+    local HttpService = game:GetService("HttpService")
+    local floor, abs = math.floor, math.abs
+    local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+    local canFolder = type(makefolder) == "function" and type(isfolder) == "function"
+    local BOT_DIR = "KzoyzOpus/bots"
+    local myName = LocalPlayer.Name
+
+    local function ensureDir()
+        if not canFile then return false end
+        if canFolder then
+            pcall(function()
+                if not isfolder("KzoyzOpus") then makefolder("KzoyzOpus") end
+                if not isfolder(BOT_DIR) then makefolder(BOT_DIR) end
+            end)
+        end
+        return true
+    end
+
+    local function safePin()
+        local p = tostring(B.Pin or "1234"):gsub("%s+", "")
+        return p ~= "" and p or "1234"
+    end
+
+    local function botStatusNow()
+        if B.Collecting then return "COLLECT" end
+        if State.Running then return "FARM (" .. tostring(State.Mode) .. ")" end
+        if Pabrik.Running then return "PABRIK" end
+        if Auto.Storage and Auto.Storage.Running then return "STORAGE" end
+        return "IDLE"
+    end
+
+    local function collectInvMap()
+        local out = {}
+        if Refs.Inv and type(Refs.Inv.items) == "table" then
+            for id, n in pairs(Refs.Inv.items) do
+                if type(id) == "number" and type(n) == "number" and n > 0 then
+                    local it = ItemDB[id]
+                    if it and it.kind ~= "tool" and not it.lock then
+                        out[id] = math.floor(n)
+                    end
+                end
+            end
+        end
+        return out
+    end
+
+    local function encodeInvCompact(inv)
+        local list = {}
+        for id, n in pairs(inv) do list[#list + 1] = { id = id, n = n } end
+        table.sort(list, function(a, b) return a.n > b.n end)
+        local chunks, cur = {}, {}
+        local curLen = 0
+        for _, e in ipairs(list) do
+            local tok = e.id .. ":" .. e.n
+            if curLen + #tok + 1 > 120 and #cur > 0 then
+                chunks[#chunks + 1] = table.concat(cur, ",")
+                cur, curLen = {}, 0
+                if #chunks >= 2 then break end -- maks 2 pesan chat agar tidak spam
+            end
+            cur[#cur + 1] = tok
+            curLen += #tok + 1
+        end
+        if #cur > 0 then chunks[#chunks + 1] = table.concat(cur, ",") end
+        return chunks
+    end
+
+    local function parseInvCompact(str)
+        local out = {}
+        for idS, nS in string.gmatch(tostring(str or ""), "(%d+):(%d+)") do
+            local id, n = tonumber(idS), tonumber(nS)
+            if id and n and n > 0 then out[id] = n end
+        end
+        return out
+    end
+
+    local function sendChatLine(text)
+        local ch = worldChannel()
+        if not ch then return false end
+        local ok = pcall(ch.SendAsync, ch, text)
+        return ok
+    end
+
+    -- File Sync lokal (otomatis jalan kalau Master & Bot di perangkat/emulator yang sama)
+    local function writeBotReportFile()
+        if not ensureDir() then return end
+        local x, y = Auto.here()
+        local payload = {
+            pin = safePin(),
+            name = myName,
+            world = Guard.worldName(),
+            x = x or -1,
+            y = y or -1,
+            status = botStatusNow(),
+            ts = os.time(),
+            inv = collectInvMap(),
+        }
+        pcall(function()
+            writefile(BOT_DIR .. "/bot_" .. myName .. ".json", HttpService:JSONEncode(payload))
+        end)
+    end
+
+    local function readLocalBotFiles()
+        if not canFile or type(listfiles) ~= "function" then return end
+        if not ensureDir() then return end
+        local ok, files = pcall(listfiles, BOT_DIR)
+        if not ok or type(files) ~= "table" then return end
+        local pin = safePin()
+        local now = os.time()
+        for _, path in ipairs(files) do
+            if string.find(path, "bot_", 1, true) and string.find(path, ".json", 1, true) then
+                local okr, raw = pcall(readfile, path)
+                if okr and type(raw) == "string" and raw ~= "" then
+                    local okj, data = pcall(HttpService.JSONDecode, HttpService, raw)
+                    if okj and type(data) == "table" and data.pin == pin
+                        and type(data.name) == "string" and data.name ~= myName
+                        and (now - (tonumber(data.ts) or 0)) <= 20 then
+                        local inv = {}
+                        if type(data.inv) == "table" then
+                            for k, v in pairs(data.inv) do
+                                local id, n = tonumber(k), tonumber(v)
+                                if id and n and n > 0 then inv[id] = n end
+                            end
+                        end
+                        B.Peers[data.name] = {
+                            world = tostring(data.world or ""),
+                            x = tonumber(data.x) or -1,
+                            y = tonumber(data.y) or -1,
+                            status = tostring(data.status or "IDLE"),
+                            seenAt = os.clock(),
+                            inv = inv,
+                            via = "file",
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    local function writeCmdFile(target, action, arg)
+        if not ensureDir() then return end
+        B.LastCmdId = (B.LastCmdId or 0) + 1
+        local payload = {
+            id = tostring(os.time()) .. "_" .. tostring(B.LastCmdId),
+            pin = safePin(),
+            master = myName,
+            target = target,
+            action = action,
+            arg = arg or "",
+            ts = os.time(),
+        }
+        pcall(function()
+            writefile(BOT_DIR .. "/cmd_" .. safePin() .. ".json", HttpService:JSONEncode(payload))
+        end)
+    end
+
+    -- Bot: stop semua aksi kerja bot
+    function B.stopWork()
+        B.Collecting = false
+        B.CollectRunId = (B.CollectRunId or 0) + 1
+        Auto.stopWalk()
+        if State.Running then stopFarm() end
+        if Clear.Running then stopClear() end
+        if Farmer.Running then stopFarmer() end
+        if Pabrik.Running then Pabrik.stop() end
+        if Auto.Storage and Auto.Storage.Running then Auto.Storage.stop() end
+        Auto.releaseInput()
+    end
+
+    -- Bot: loop Auto Collect semua drop di world
+    local function startBotCollect()
+        B.stopWork()
+        B.Collecting = true
+        B.CollectRunId = (B.CollectRunId or 0) + 1
+        local runId = B.CollectRunId
+        B.LastLog = "Bot mulai Auto Collect world"
+        Auto.autoBegin()
+        task.spawn(function()
+            local skip = {}
+            while alive() and B.Role == "Bot" and B.Collecting and B.CollectRunId == runId do
+                Drops.bindWorld()
+                if not Drops.list then pcall(findDropRefs) end
+                local w = Refs.World
+                local st = Auto.playerState()
+                if not w or not Drops.list or not st or st.dead then
+                    task.wait(0.4)
+                    continue
+                end
+                local now = os.clock()
+                local best, dist = nil, nil
+                for _, d in ipairs(Drops.snapshot()) do
+                    if d.n > 0 and not d.display
+                        and d.x >= 0 and d.y >= 0 and d.x < w.w and d.y < w.h
+                        and not Auto.solidAt(floor(d.x), floor(d.y))
+                        and Auto.canTry(d, now) and (not skip[d.uid] or now >= skip[d.uid])
+                        and Drops.room(d.id) > 0 then
+                        local dx, dy = d.x - st.x, d.y - (st.y - 0.475)
+                        local dd = dx * dx + 4 * dy * dy
+                        if not dist or dd < dist then best, dist = d, dd end
+                    end
+                end
+                if not best then
+                    task.wait(0.6)
+                    continue
+                end
+                local before = invCount(best.id)
+                local function live()
+                    return alive() and B.Role == "Bot" and B.Collecting and B.CollectRunId == runId and Refs.World == w
+                end
+                local function cancel() return not live() or invCount(best.id) > before end
+                if State.CollectMode == "Remote" then
+                    local cur, R = Auto.playerState(), (State.CollectRadius or 3) + 0.2
+                    if cur and abs(best.x - cur.x) <= R and abs(best.y - (cur.y - 0.475)) <= R then
+                        pcall(Auto.takeDrop, best)
+                    end
+                end
+                if live() and invCount(best.id) <= before then
+                    pcall(Move.visitDrop, best, cancel)
+                end
+                Auto.releaseInput()
+                if live() and invCount(best.id) <= before then
+                    skip[best.uid] = os.clock() + 4
+                end
+                task.wait(0.08)
+            end
+            Auto.releaseInput()
+            Auto.autoEnd()
+        end)
+    end
+
+    -- Bot: kirim balasan status / inventory ke Master via Chat + File
+    local function botReplyStatus()
+        writeBotReportFile()
+        local x, y = Auto.here()
+        sendChatLine(("!zkr %s pong %s %d %d %s"):format(
+            safePin(), Guard.worldName() ~= "" and Guard.worldName() or "-", x or -1, y or -1, botStatusNow():gsub("%s+", "_")))
+    end
+
+    local function botReplyInv()
+        writeBotReportFile()
+        local inv = collectInvMap()
+        local chunks = encodeInvCompact(inv)
+        if #chunks == 0 then
+            sendChatLine(("!zkr %s inv 1/1 EMPTY"):format(safePin()))
+            return
+        end
+        for i, ch in ipairs(chunks) do
+            sendChatLine(("!zkr %s inv %d/%d %s"):format(safePin(), i, #chunks, ch))
+            if i < #chunks then task.wait(0.6) end
+        end
+    end
+
+    -- Bot: eksekusi perintah dari Master
+    local function executeBotCommand(sender, action, arg)
+        if B.Role ~= "Bot" then return end
+        local wl = tostring(B.MasterName or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if wl ~= "" and string.lower(sender) ~= string.lower(wl) then return end
+        B.LastLog = ("Perintah [%s] dari %s"):format(tostring(action), tostring(sender))
+
+        if action == "ping" then
+            task.spawn(botReplyStatus)
+        elseif action == "inv" then
+            task.spawn(botReplyInv)
+        elseif action == "stop" then
+            B.stopWork()
+            task.spawn(botReplyStatus)
+        elseif action == "goto" then
+            local tx, ty = string.match(arg or "", "^(-?%d+),(-?%d+)$")
+            tx, ty = tonumber(tx), tonumber(ty)
+            if tx and ty and tx >= 0 then
+                B.stopWork()
+                task.spawn(function()
+                    Auto.autoBegin()
+                    Auto.walkTo(tx, ty, 45, function() return not alive() or B.Role ~= "Bot" end)
+                    Auto.releaseInput()
+                    Auto.autoEnd()
+                    botReplyStatus()
+                end)
+            end
+        elseif action == "world" then
+            local rawW = tostring(arg or ""):gsub("^%s+", ""):gsub("%s+$", "")
+            if rawW ~= "" then
+                B.stopWork()
+                task.spawn(function()
+                    local wName, door = Auto.parseWorldTarget(rawW)
+                    if wName ~= "" then
+                        Pabrik.Traveling = true
+                        Auto.goWorld(wName, door, function() return alive() and B.Role == "Bot" end)
+                        Pabrik.Traveling = false
+                        task.wait(0.8)
+                        botReplyStatus()
+                    end
+                end)
+            end
+        elseif action == "collect" then
+            startBotCollect()
+            task.spawn(botReplyStatus)
+        elseif action == "farm" then
+            -- Format arg: "<blockId>|<mode>|<dx,dy;dx,dy;...>"
+            local idS, modeS, offS = string.match(arg or "", "^(%d+)|([^|]+)|(.*)$")
+            local bid = tonumber(idS)
+            B.stopWork()
+            if bid and bid > 0 then State.SelectedId = bid end
+            if modeS == "Place + Break" or modeS == "Break saja" or modeS == "Place saja" then
+                State.Mode = modeS
+            end
+            if offS and offS ~= "" then
+                table.clear(State.Offsets)
+                for k in string.gmatch(offS, "[^;]+") do
+                    if string.match(k, "^-?%d+,-?%d+$") then State.Offsets[k] = true end
+                end
+            elseif next(State.Offsets) == nil then
+                State.Offsets["1,0"] = true
+            end
+            task.spawn(function()
+                task.wait(0.2)
+                startFarm()
+                botReplyStatus()
+            end)
+        elseif action == "drop" then
+            -- Format arg: "<itemId>,<qty>" (qty 0 = semua)
+            local idS, qS = string.match(arg or "", "^(%d+),(%d+)$")
+            local iid, qty = tonumber(idS), tonumber(qS) or 0
+            if iid and iid > 0 then
+                B.stopWork()
+                task.spawn(function()
+                    local have = invCount(iid)
+                    local n = (qty > 0) and math.min(have, qty) or have
+                    if n > 0 then
+                        Auto.pauseCollectForTrip()
+                        Auto.faceDropDir(Pabrik.DropDir or "Kanan", function() return alive() and B.Role == "Bot" end)
+                        Auto.dropItems(iid, n, function() return alive() and B.Role == "Bot" end)
+                        Auto.restoreCollectAfterTrip()
+                    end
+                    botReplyInv()
+                end)
+            end
+        elseif action == "dropall" then
+            B.stopWork()
+            task.spawn(function()
+                Auto.pauseCollectForTrip()
+                Auto.faceDropDir(Pabrik.DropDir or "Kanan", function() return alive() and B.Role == "Bot" end)
+                local inv = collectInvMap()
+                for iid, n in pairs(inv) do
+                    if not alive() or B.Role ~= "Bot" then break end
+                    if n > 0 then
+                        Auto.dropItems(iid, n, function() return alive() and B.Role == "Bot" end)
+                        task.wait(0.35)
+                    end
+                end
+                Auto.restoreCollectAfterTrip()
+                botReplyInv()
+            end)
+        end
+    end
+
+    -- Master: kirim perintah ke Bot (via Chat World + File Sync lokal)
+    function B.sendCommand(action, arg)
+        if B.Role ~= "Master" then
+            notify("Bot Control", "Ubah Peran ke 'Master (Pengendali)' dulu", 3)
+            return
+        end
+        local tgt = tostring(B.Target or "SEMUA")
+        if tgt == "" then tgt = "SEMUA" end
+        B.LastLog = ("Kirim [%s] -> %s"):format(action, tgt)
+        writeCmdFile(tgt, action, arg or "")
+        local msg = ("!zk %s %s %s %s"):format(safePin(), tgt, action, tostring(arg or ""))
+        sendChatLine(msg)
+    end
+
+    -- Dengarkan pesan Chat World untuk protokol !zk (perintah) dan !zkr (balasan bot)
+    pcall(function()
+        if TextChatService and TextChatService.MessageReceived then
+            table.insert(Connections, TextChatService.MessageReceived:Connect(function(msg)
+                if not alive() or B.Role == "Mati" then return end
+                local src = msg and msg.TextSource
+                local sender = src and src.Name or ""
+                if sender == "" or sender == myName then return end
+                local text = tostring(msg.Text or "")
+                local pin = safePin()
+
+                if B.Role == "Bot" and string.sub(text, 1, 4) == "!zk " then
+                    local p, tgt, act, rest = string.match(text, "^!zk%s+(%S+)%s+(%S+)%s+(%S+)%s*(.*)$")
+                    if p == pin and (tgt == "SEMUA" or string.lower(tgt) == string.lower(myName)) then
+                        executeBotCommand(sender, act, rest)
+                    end
+                elseif B.Role == "Master" and string.sub(text, 1, 5) == "!zkr " then
+                    local p, kind, rest = string.match(text, "^!zkr%s+(%S+)%s+(%S+)%s*(.*)$")
+                    if p ~= pin then return end
+                    local peer = B.Peers[sender] or { world = "-", x = -1, y = -1, status = "IDLE", inv = {} }
+                    peer.seenAt = os.clock()
+                    peer.via = "chat"
+                    if kind == "pong" then
+                        local w, x, y, st = string.match(rest, "^(%S+)%s+(-?%d+)%s+(-?%d+)%s*(.*)$")
+                        if w then
+                            peer.world = w
+                            peer.x, peer.y = tonumber(x) or -1, tonumber(y) or -1
+                            peer.status = (st and st ~= "") and st:gsub("_", " ") or "IDLE"
+                        end
+                        B.LastLog = ("Bot %s online di %s (%d,%d)"):format(sender, peer.world, peer.x, peer.y)
+                    elseif kind == "inv" then
+                        local partS, body = string.match(rest, "^(%d+/%d+)%s*(.*)$")
+                        if partS and string.sub(partS, 1, 2) == "1/" then peer.inv = {} end
+                        if body and body ~= "EMPTY" then
+                            for id, n in pairs(parseInvCompact(body)) do peer.inv[id] = n end
+                        end
+                        B.LastLog = "Inventory diterima dari " .. sender
+                    end
+                    B.Peers[sender] = peer
+                end
+            end))
+        end
+    end)
+
+    -- Background loop: File Sync lokal (Bot tulis laporan tiap 2 dtk & baca cmd file; Master baca file bot)
+    local seenFileCmd = nil
+    task.spawn(function()
+        while alive() do
+            if B.Role == "Bot" and canFile then
+                writeBotReportFile()
+                local cmdPath = BOT_DIR .. "/cmd_" .. safePin() .. ".json"
+                if isfile(cmdPath) then
+                    local okr, raw = pcall(readfile, cmdPath)
+                    if okr and type(raw) == "string" and raw ~= "" then
+                        local okj, data = pcall(HttpService.JSONDecode, HttpService, raw)
+                        if okj and type(data) == "table" and data.id ~= seenFileCmd
+                            and data.pin == safePin() and (os.time() - (tonumber(data.ts) or 0)) <= 10 then
+                            seenFileCmd = data.id
+                            if data.target == "SEMUA" or string.lower(tostring(data.target)) == string.lower(myName) then
+                                executeBotCommand(tostring(data.master or ""), tostring(data.action or ""), tostring(data.arg or ""))
+                            end
+                        end
+                    end
+                end
+            elseif B.Role == "Master" and canFile then
+                readLocalBotFiles()
+            end
+            task.wait(1.5)
+        end
+    end)
+
+    -- ===== TAB: BOT CONTROL =====
+    local BTab = makeTab("Bot Control", "bot", "farm")
+
+    safe(function()
+        UI.BotStatus = BTab:Paragraph({ Title = "Status Bot Control", Desc = "-" })
+    end)
+
+    local bRole = box(BTab, "Peran & Koneksi Multi-Akun", true)
+    local bAct = box(BTab, "Perintah Break, Place & Collect (Master)", true)
+    local bMove = box(BTab, "Gerak & Pindah World (Master)", true)
+    local bInv = box(BTab, "Akses Inventory Bot (Master)", true)
+
+    local function roleToLabel(r)
+        if r == "Master" then return "Master (Pengendali)" end
+        if r == "Bot" then return "Bot (Pekerja)" end
+        return "Mati"
+    end
+
+    safe(function()
+        bRole:Dropdown({
+            Title = "Peran akun ini",
+            Desc = "Akun utama = Master | Akun alt = Bot (jalankan script yang sama dengan PIN yang sama)",
+            Values = { "Mati", "Master (Pengendali)", "Bot (Pekerja)" },
+            Value = roleToLabel(B.Role),
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v == "Master (Pengendali)" then
+                    B.Role = "Master"
+                    notify("Bot Control", "Mode MASTER aktif (PIN: " .. safePin() .. ")", 4)
+                elseif v == "Bot (Pekerja)" then
+                    B.Role = "Bot"
+                    notify("Bot Control", "Mode BOT aktif, menunggu perintah Master (PIN: " .. safePin() .. ")", 4)
+                else
+                    B.Role = "Mati"
+                    B.stopWork()
+                end
+            end,
+        })
+    end)
+
+    safe(function()
+        bRole:Input({
+            Title = "Kode PIN",
+            Desc = "Master dan semua Bot harus memakai PIN yang sama",
+            Value = B.Pin,
+            Placeholder = "1234",
+            Callback = function(t) B.Pin = tostring(t or "1234") end,
+        })
+    end)
+
+    safe(function()
+        bRole:Input({
+            Title = "Nama Akun Master (khusus Bot, opsional)",
+            Desc = "Isi username akun utama agar Bot hanya mau menerima perintah dari akun tersebut",
+            Value = B.MasterName,
+            Placeholder = "UsernameMaster",
+            Callback = function(t) B.MasterName = tostring(t or "") end,
+        })
+    end)
+
+    safe(function()
+        UI.BotTargetDropdown = bRole:Dropdown({
+            Title = "Target Bot (khusus Master)",
+            Desc = "Pilih SEMUA atau 1 bot tertentu",
+            Values = { "SEMUA" },
+            Value = B.Target,
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if type(v) == "string" and v ~= "" then B.Target = v end
+            end,
+        })
+    end)
+
+    safe(function()
+        bRole:Button({
+            Title = "Cek Bot Online (Ping)",
+            Desc = "Panggil semua Bot agar melapor posisi & statusnya",
+            Callback = function() B.sendCommand("ping", "") end,
+        })
+    end)
+
+    -- Box 2: Break, Place & Collect
+    safe(function()
+        bAct:Dropdown({
+            Title = "Mode Farm Bot",
+            Values = { "Place + Break", "Break saja", "Place saja" },
+            Value = B.FarmMode,
+            Callback = function(v)
+                if type(v) == "table" then v = v[1] end
+                if v == "Place + Break" or v == "Break saja" or v == "Place saja" then B.FarmMode = v end
+            end,
+        })
+    end)
+
+    safe(function()
+        bAct:Button({
+            Title = "Mulai Bot Break & Place",
+            Desc = "Kirim Block & Grid Tile yang dipilih di Tab Farm Master ke Bot lalu mulai Auto Farm",
+            Callback = function()
+                local bid = State.SelectedId or 0
+                local offs = {}
+                for k in pairs(State.Offsets) do offs[#offs + 1] = k end
+                if #offs == 0 then offs[1] = "1,0" end
+                B.sendCommand("farm", ("%d|%s|%s"):format(bid, B.FarmMode, table.concat(offs, ";")))
+            end,
+        })
+    end)
+
+    safe(function()
+        bAct:Button({
+            Title = "Mulai Bot Auto Collect",
+            Desc = "Suruh Bot keliling pungut semua drop di world",
+            Callback = function() B.sendCommand("collect", "") end,
+        })
+    end)
+
+    safe(function()
+        bAct:Button({
+            Title = "Stop Semua Aksi Bot",
+            Desc = "Hentikan farm, collect, dan gerak Bot",
+            Callback = function() B.sendCommand("stop", "") end,
+        })
+    end)
+
+    -- Box 3: Gerak & Pindah World
+    safe(function()
+        bMove:Button({
+            Title = "Panggil Bot ke Posisi Saya",
+            Desc = "Bot berjalan otomatis ke koordinat (x,y) Master sekarang",
+            Callback = function()
+                local x, y = Auto.here()
+                if not x then notify("Bot Control", "Kamu belum masuk world", 3); return end
+                B.sendCommand("goto", ("%d,%d"):format(x, y))
+            end,
+        })
+    end)
+
+    safe(function()
+        bMove:Input({
+            Title = "World tujuan Bot",
+            Desc = "WORLD atau WORLD:ID",
+            Value = B.WorldInput,
+            Placeholder = "FARM1:1",
+            Callback = function(t) B.WorldInput = tostring(t or "") end,
+        })
+    end)
+
+    safe(function()
+        bMove:Button({
+            Title = "Suruh Bot Pindah World",
+            Desc = "Bot otomatis masuk ke World tujuan di atas",
+            Callback = function()
+                local w = tostring(B.WorldInput or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                if w == "" then w = Guard.worldName() end
+                if w == "" then notify("Bot Control", "Isi World tujuan dulu", 3); return end
+                B.sendCommand("world", w)
+            end,
+        })
+    end)
+
+    -- Box 4: Akses Inventory Bot
+    safe(function()
+        UI.BotInvParagraph = bInv:Paragraph({ Title = "Isi Inventory Bot", Desc = "Tekan 'Baca Inventory Bot' untuk melihat isi tas bot" })
+    end)
+
+    safe(function()
+        bInv:Button({
+            Title = "Baca / Refresh Inventory Bot",
+            Desc = "Minta Bot mengirim daftar isi tasnya ke Master",
+            Callback = function() B.sendCommand("inv", "") end,
+        })
+    end)
+
+    safe(function()
+        UI.BotInvDropdown = bInv:Dropdown({
+            Title = "Pilih item dari Inventory Bot",
+            Desc = "Item yang dipilih otomatis mengisi ID item untuk di-drop dari Bot",
+            Values = { "(belum ada data inventory)" },
+            Callback = function(opt)
+                local id = tonumber(string.match(tostring(opt or ""), "%[(%d+)%]$"))
+                if id then B.DropItemId = id end
+            end,
+        })
+    end)
+
+    safe(function()
+        bInv:Input({
+            Title = "Jumlah yang diambil / di-drop (0 = semua)",
+            Value = tostring(B.DropQty or 0),
+            Placeholder = "0",
+            Callback = function(t) B.DropQty = math.max(0, math.floor(tonumber(t) or 0)) end,
+        })
+    end)
+
+    safe(function()
+        bInv:Button({
+            Title = "Suruh Bot Drop Item Terpilih",
+            Desc = "Bot akan men-drop item terpilih dari tasnya (panggil bot dulu ke dekatmu agar langsung kamu ambil)",
+            Callback = function()
+                if not B.DropItemId or B.DropItemId <= 0 then
+                    notify("Bot Control", "Pilih item dari Inventory Bot dulu", 3)
+                    return
+                end
+                B.sendCommand("drop", ("%d,%d"):format(B.DropItemId, B.DropQty or 0))
+            end,
+        })
+    end)
+
+    safe(function()
+        bInv:Button({
+            Title = "Suruh Bot Drop SEMUA Block & Seed",
+            Desc = "Bot men-drop seluruh block & seed (non-lock) di tasnya",
+            Callback = function() B.sendCommand("dropall", "") end,
+        })
+    end)
+
+    -- Update UI Status & daftar Bot / Inventory
+    task.spawn(function()
+        while alive() do
+            if UI.visible("Bot Control") then
+                local now = os.clock()
+                local names, peerLines = { "SEMUA" }, {}
+                local invLines, invOpts = {}, {}
+                local seenInv = {}
+
+                for name, p in pairs(B.Peers) do
+                    if now - (p.seenAt or 0) <= 120 then
+                        names[#names + 1] = name
+                        peerLines[#peerLines + 1] = ("- %s | %s (%d,%d) | %s [%s]")
+                            :format(name, tostring(p.world or "-"), p.x or -1, p.y or -1, tostring(p.status or "IDLE"), tostring(p.via or "chat"))
+                        if B.Target == "SEMUA" or B.Target == name then
+                            local list = {}
+                            for id, n in pairs(p.inv or {}) do list[#list + 1] = { id = id, n = n } end
+                            table.sort(list, function(a, b) return a.n > b.n end)
+                            if #list > 0 then
+                                local parts = {}
+                                for i, e in ipairs(list) do
+                                    if i <= 12 then parts[#parts + 1] = itemName(e.id) .. " x" .. e.n .. " [" .. e.id .. "]" end
+                                    if not seenInv[e.id] then
+                                        seenInv[e.id] = true
+                                        invOpts[#invOpts + 1] = ("%s x%d [%d]"):format(itemName(e.id), e.n, e.id)
+                                    end
+                                end
+                                invLines[#invLines + 1] = name .. ": " .. table.concat(parts, ", ")
+                            end
+                        end
+                    end
+                end
+                table.sort(names, function(a, b)
+                    if a == "SEMUA" then return true end
+                    if b == "SEMUA" then return false end
+                    return a < b
+                end)
+
+                local sig = table.concat(names, "|")
+                if sig ~= B.PeerSig and UI.BotTargetDropdown then
+                    B.PeerSig = sig
+                    UI.later("botPeers", function()
+                        UI.exec(function() UI.BotTargetDropdown:Refresh(names) end)
+                    end)
+                end
+
+                local isig = table.concat(invOpts, "|")
+                if isig ~= B.InvSig and UI.BotInvDropdown then
+                    B.InvSig = isig
+                    UI.later("botInvOpts", function()
+                        UI.exec(function()
+                            UI.BotInvDropdown:Refresh(#invOpts > 0 and invOpts or { "(belum ada data inventory)" })
+                        end)
+                    end)
+                end
+
+                local statusTxt = table.concat({
+                    "Peran   : " .. roleToLabel(B.Role) .. " | PIN: " .. safePin(),
+                    "Akun    : " .. myName .. " | Status: " .. botStatusNow(),
+                    "Bot aktif (" .. (#names - 1) .. "):\n" .. (#peerLines > 0 and table.concat(peerLines, "\n") or "- Belum ada bot terhubung (tekan Ping)"),
+                    "Log     : " .. tostring(B.LastLog or "-"),
+                }, "\n")
+                if UI.BotStatus and statusTxt ~= B.Shown then
+                    B.Shown = statusTxt
+                    pcall(function() UI.BotStatus:SetDesc(statusTxt) end)
+                end
+
+                local invTxt = #invLines > 0 and table.concat(invLines, "\n") or "Belum ada data inventory (tekan Baca Inventory Bot)"
+                if UI.BotInvParagraph and invTxt ~= B.InvShown then
+                    B.InvShown = invTxt
+                    pcall(function() UI.BotInvParagraph:SetDesc(invTxt) end)
                 end
             end
             task.wait(1)
