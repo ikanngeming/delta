@@ -15735,7 +15735,249 @@ do (function()
         end)
     end)
 
-    -- Update Mini Pill HUD + Tab Dashboard (1 Hz, ringan!)
+    -- ===== VISUAL GRAFIK DASHBOARD (tertanam langsung di dalam Tab Dashboard) =====
+    local BG_CARD  = Color3.fromRGB(20, 26, 44)
+    local GREEN    = Color3.fromRGB(45, 212, 160)
+    local TEXT_DIM = Color3.fromRGB(108, 122, 160)
+
+    local function findDashContainer()
+        local function checkObj(obj)
+            if type(obj) ~= "table" then return nil end
+            for _, k in ipairs({ "ContainerFrame", "Container", "ScrollingFrame", "Canvas", "Content", "Main", "Frame" }) do
+                local v = rawget(obj, k)
+                if typeof(v) == "Instance" then
+                    if v:IsA("ScrollingFrame") then return v end
+                    local sf = v:FindFirstAncestorOfClass("ScrollingFrame")
+                    if sf then return sf end
+                    if v:FindFirstChildOfClass("UIListLayout") then return v end
+                    if v.Parent and v.Parent:FindFirstChildOfClass("UIListLayout") then return v.Parent end
+                end
+            end
+            local ue = rawget(obj, "UIElements")
+            if type(ue) == "table" then
+                local r = checkObj(ue)
+                if r then return r end
+            end
+            return nil
+        end
+        local c = checkObj(UI.Tabs["Dashboard"]) or checkObj(UI.DashOverview) or checkObj(UI.DashStats)
+        if c then return c end
+        -- Fallback scan di GUI WindUI mencari paragraph "Overview"
+        local roots = { PlayerGui }
+        pcall(function()
+            local cg = game:GetService("CoreGui")
+            if cg then roots[#roots + 1] = cg end
+        end)
+        for _, root in ipairs(roots) do
+            for _, gui in ipairs(root:GetChildren()) do
+                if gui:IsA("ScreenGui") and gui.Name ~= "ZekioMiniHud" and gui.Name ~= "ZekioSupremeGrid" and gui.Name ~= "ZekioSupremeFlyPad" then
+                    for _, d in ipairs(gui:GetDescendants()) do
+                        if d:IsA("TextLabel") and (d.Text == "Overview" or d.Text == "Statistik Sesi") then
+                            local sf = d:FindFirstAncestorOfClass("ScrollingFrame")
+                            if sf then return sf end
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    local DashCards, DirtBarWrap, DirtBarTitle, DirtBarFill, RefDotsLbl = nil, nil, nil, nil, nil
+    local chartBuilt = false
+
+    local function buildDashCharts()
+        if chartBuilt then return true end
+        local parent = findDashContainer()
+        if not parent then return false end
+        chartBuilt = true
+
+        local Wrap = Instance.new("Frame")
+        Wrap.Name = "ZekioDashCharts"
+        Wrap.Size = UDim2.new(1, 0, 0, 232)
+        Wrap.BackgroundTransparency = 1
+        Wrap.LayoutOrder = -100
+        Wrap.Parent = parent
+
+        local List = Instance.new("UIListLayout")
+        List.Padding = UDim.new(0, 8)
+        List.SortOrder = Enum.SortOrder.LayoutOrder
+        List.Parent = Wrap
+
+        -- 1. Kartu Progress Dirt Farm (muncul otomatis saat Dirt Farm jalan)
+        DirtBarWrap = Instance.new("Frame")
+        DirtBarWrap.Size = UDim2.new(1, 0, 0, 48)
+        DirtBarWrap.BackgroundColor3 = BG_CARD
+        DirtBarWrap.BorderSizePixel = 0
+        DirtBarWrap.Visible = false
+        DirtBarWrap.LayoutOrder = 1
+        DirtBarWrap.Parent = Wrap
+        Instance.new("UICorner", DirtBarWrap).CornerRadius = UDim.new(0, 10)
+        Instance.new("UIStroke", DirtBarWrap).Color = ACCENT
+
+        DirtBarTitle = Instance.new("TextLabel")
+        DirtBarTitle.Size = UDim2.new(1, -20, 0, 18)
+        DirtBarTitle.Position = UDim2.fromOffset(10, 6)
+        DirtBarTitle.BackgroundTransparency = 1
+        DirtBarTitle.Font = Enum.Font.GothamBold
+        DirtBarTitle.TextSize = 11
+        DirtBarTitle.TextXAlignment = Enum.TextXAlignment.Left
+        DirtBarTitle.TextColor3 = TEXT_HI
+        DirtBarTitle.Text = "Dirt Farm 0%"
+        DirtBarTitle.Parent = DirtBarWrap
+
+        local barBg = Instance.new("Frame")
+        barBg.Size = UDim2.new(1, -20, 0, 8)
+        barBg.Position = UDim2.fromOffset(10, 30)
+        barBg.BackgroundColor3 = Color3.fromRGB(30, 38, 62)
+        barBg.BorderSizePixel = 0
+        barBg.Parent = DirtBarWrap
+        Instance.new("UICorner", barBg).CornerRadius = UDim.new(1, 0)
+
+        DirtBarFill = Instance.new("Frame")
+        DirtBarFill.Size = UDim2.new(0, 0, 1, 0)
+        DirtBarFill.BackgroundColor3 = ACCENT
+        DirtBarFill.BorderSizePixel = 0
+        DirtBarFill.Parent = barBg
+        Instance.new("UICorner", DirtBarFill).CornerRadius = UDim.new(1, 0)
+
+        -- 2. Grid 4x2 Kartu Statistik + Mini Bar Chart Sparkline
+        local Grid = Instance.new("Frame")
+        Grid.Size = UDim2.new(1, 0, 0, 182)
+        Grid.BackgroundTransparency = 1
+        Grid.LayoutOrder = 2
+        Grid.Parent = Wrap
+
+        local GLayout = Instance.new("UIGridLayout")
+        GLayout.CellSize = UDim2.new(0.25, -5, 0, 88)
+        GLayout.CellPadding = UDim2.fromOffset(6, 6)
+        GLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        GLayout.Parent = Grid
+
+        DashCards = {}
+        local defs = {
+            { key = "gems",   title = "Gems",            color = GREEN },
+            { key = "broken", title = "Blocks broken",   color = ACCENT },
+            { key = "placed", title = "Blocks placed",   color = ACCENT },
+            { key = "drops",  title = "Drops collected", color = ACCENT },
+            { key = "harv",   title = "Trees harvested", color = GREEN },
+            { key = "plant",  title = "Seeds planted",   color = ACCENT },
+            { key = "blocks", title = "Block in bag",    color = ACCENT },
+            { key = "seeds",  title = "Seeds in bag",    color = ACCENT },
+        }
+        for i, def in ipairs(defs) do
+            local card = Instance.new("Frame")
+            card.BackgroundColor3 = BG_CARD
+            card.BorderSizePixel = 0
+            card.LayoutOrder = i
+            card.Parent = Grid
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 10)
+            Instance.new("UIStroke", card).Color = BORDER_SM
+
+            local tLbl = Instance.new("TextLabel")
+            tLbl.Size = UDim2.new(1, -14, 0, 14)
+            tLbl.Position = UDim2.fromOffset(8, 6)
+            tLbl.BackgroundTransparency = 1
+            tLbl.Font = Enum.Font.Gotham
+            tLbl.TextSize = 10
+            tLbl.TextXAlignment = Enum.TextXAlignment.Left
+            tLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            tLbl.TextColor3 = TEXT_MID
+            tLbl.Text = def.title
+            tLbl.Parent = card
+
+            local vLbl = Instance.new("TextLabel")
+            vLbl.Size = UDim2.new(1, -14, 0, 22)
+            vLbl.Position = UDim2.fromOffset(8, 21)
+            vLbl.BackgroundTransparency = 1
+            vLbl.Font = Enum.Font.GothamBold
+            vLbl.TextSize = 16
+            vLbl.TextXAlignment = Enum.TextXAlignment.Left
+            vLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            vLbl.TextColor3 = TEXT_HI
+            vLbl.Text = "0"
+            vLbl.Parent = card
+
+            local sLbl = Instance.new("TextLabel")
+            sLbl.Size = UDim2.new(1, -14, 0, 12)
+            sLbl.Position = UDim2.fromOffset(8, 43)
+            sLbl.BackgroundTransparency = 1
+            sLbl.Font = Enum.Font.Gotham
+            sLbl.TextSize = 9
+            sLbl.TextXAlignment = Enum.TextXAlignment.Left
+            sLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            sLbl.TextColor3 = (def.key == "gems") and GREEN or TEXT_DIM
+            sLbl.Text = "0/hr"
+            sLbl.Parent = card
+
+            -- 10 batang grafik mini (sparkline) di bagian bawah kartu
+            local bars = {}
+            for bi = 1, 10 do
+                local bar = Instance.new("Frame")
+                bar.AnchorPoint = Vector2.new(0, 1)
+                bar.Size = UDim2.new(0.082, 0, 0, 3)
+                bar.Position = UDim2.new(0.06 + (bi - 1) * 0.09, 0, 1, -6)
+                bar.BackgroundColor3 = def.color
+                bar.BackgroundTransparency = 0.2
+                bar.BorderSizePixel = 0
+                bar.Parent = card
+                Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 2)
+                bars[bi] = bar
+            end
+            DashCards[def.key] = { val = vLbl, sub = sLbl, bars = bars, hist = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } }
+        end
+
+        -- 3. Strip status koneksi referensi (titik hijau/merah)
+        local RefBar = Instance.new("Frame")
+        RefBar.Size = UDim2.new(1, 0, 0, 28)
+        RefBar.BackgroundColor3 = BG_CARD
+        RefBar.BorderSizePixel = 0
+        RefBar.LayoutOrder = 3
+        RefBar.Parent = Wrap
+        Instance.new("UICorner", RefBar).CornerRadius = UDim.new(0, 8)
+        Instance.new("UIStroke", RefBar).Color = BORDER_SM
+
+        RefDotsLbl = Instance.new("TextLabel")
+        RefDotsLbl.Size = UDim2.new(1, -16, 1, 0)
+        RefDotsLbl.Position = UDim2.fromOffset(8, 0)
+        RefDotsLbl.BackgroundTransparency = 1
+        RefDotsLbl.Font = Enum.Font.GothamBold
+        RefDotsLbl.TextSize = 10
+        RefDotsLbl.TextXAlignment = Enum.TextXAlignment.Left
+        RefDotsLbl.RichText = true
+        RefDotsLbl.TextColor3 = TEXT_MID
+        RefDotsLbl.Text = ""
+        RefDotsLbl.Parent = RefBar
+
+        UI.DashWrap = Wrap
+        return true
+    end
+
+    local function pushSpark(card, val)
+        if not card then return end
+        local h = card.hist
+        table.remove(h, 1)
+        h[10] = val
+        local mx = 1
+        for i = 1, 10 do if h[i] > mx then mx = h[i] end end
+        for i = 1, 10 do
+            local px = math.max(3, math.floor((h[i] / mx) * 24))
+            card.bars[i].Size = UDim2.new(0.082, 0, 0, px)
+        end
+    end
+
+    local function refDot(label, ok)
+        local col = ok and "#2DD4A0" or "#E05263"
+        return ('<font color="%s">●</font> %s'):format(col, label)
+    end
+
+    local function textBar(cur, maxVal)
+        local pct = math.clamp((cur or 0) / math.max(1, maxVal or 1), 0, 1)
+        local fill = math.floor(pct * 10 + 0.5)
+        return "[" .. string.rep("#", fill) .. string.rep("-", 10 - fill) .. "]"
+    end
+
+    -- Update Mini Pill HUD + Tab Dashboard Grafik (1 Hz, ringan!)
     local lastOv, lastSt, lastRf = nil, nil, nil
     task.spawn(function()
         while alive() do
@@ -15784,17 +16026,83 @@ do (function()
 
             -- Update Tab Dashboard hanya saat tab Dashboard sedang dibuka
             if UI.visible("Dashboard") then
+                if not chartBuilt then pcall(buildDashCharts) end
+
                 local g = Stats.gemsNow and Stats.gemsNow() or nil
                 if g and not Stats.Gems0 then Stats.Gems0 = g end
                 local elapsed = os.clock() - (Stats.T0 or os.clock())
                 local hours = math.max(elapsed / 3600, 1 / 3600)
 
+                local base = Stats.Base or {}
+                local dGems = (g and Stats.Gems0) and (g - Stats.Gems0) or 0
+                local dBrk  = (State.Broken or 0) - (base.broken or 0)
+                local dPlc  = (State.Placed or 0) - (base.placed or 0)
+                local dCol  = (State.Collected or 0) - (base.collected or 0)
+                local dHarv = (Farmer.Harvested or 0) + (Pabrik.Harvested or 0) - (base.harvested or 0)
+                local dPlnt = (Farmer.Planted or 0) + (Pabrik.Planted or 0) - (base.planted or 0)
+                local selBlk = State.SelectedId or Pabrik.BlockId or Build.BlockId
+                local selSd  = Pabrik.SeedId or (selBlk and Auto.seedOfBlock(selBlk))
+                local nBlk   = selBlk and invCount(selBlk) or 0
+                local nSd    = selSd and invCount(selSd) or 0
+
+                -- Update Grafik Visual Native (Kartu 4x2 + Sparkline Bar + Dirt Progress)
+                if chartBuilt and DashCards then
+                    pcall(function()
+                        if DirtBarWrap then
+                            DirtBarWrap.Visible = Build.Running == true
+                            if UI.DashWrap then
+                                UI.DashWrap.Size = UDim2.new(1, 0, 0, Build.Running and 286 or 232)
+                            end
+                            if Build.Running then
+                                DirtBarTitle.Text = ("Dirt Farm %d%% (%d/%d) | %s"):format(dirtPct, dirtDone, dirtTotal, tostring(Build.Status or "-"))
+                                DirtBarFill.Size = UDim2.new(math.clamp(dirtPct / 100, 0, 1), 0, 1, 0)
+                            end
+                        end
+                        DashCards.gems.val.Text   = g and fmtNum(g) or "-"
+                        DashCards.gems.sub.Text   = ("%s%s | %s/hr"):format(dGems >= 0 and "+" or "", fmtNum(dGems), fmtNum(dGems / hours))
+                        DashCards.broken.val.Text = fmtNum(dBrk)
+                        DashCards.broken.sub.Text = fmtNum(dBrk / hours) .. "/hr"
+                        DashCards.placed.val.Text = fmtNum(dPlc)
+                        DashCards.placed.sub.Text = fmtNum(dPlc / hours) .. "/hr"
+                        DashCards.drops.val.Text  = fmtNum(dCol)
+                        DashCards.drops.sub.Text  = fmtNum(dCol / hours) .. "/hr"
+                        DashCards.harv.val.Text   = fmtNum(dHarv)
+                        DashCards.harv.sub.Text   = fmtNum(dHarv / hours) .. "/hr"
+                        DashCards.plant.val.Text  = fmtNum(dPlnt)
+                        DashCards.plant.sub.Text  = fmtNum(dPlnt / hours) .. "/hr"
+                        DashCards.blocks.val.Text = fmtNum(nBlk)
+                        DashCards.blocks.sub.Text = selBlk and itemName(selBlk) or "no block"
+                        DashCards.seeds.val.Text  = fmtNum(nSd)
+                        DashCards.seeds.sub.Text  = selSd and itemName(selSd) or "no seed"
+
+                        pushSpark(DashCards.gems, math.max(0, dGems))
+                        pushSpark(DashCards.broken, math.max(0, dBrk))
+                        pushSpark(DashCards.placed, math.max(0, dPlc))
+                        pushSpark(DashCards.drops, math.max(0, dCol))
+                        pushSpark(DashCards.harv, math.max(0, dHarv))
+                        pushSpark(DashCards.plant, math.max(0, dPlnt))
+                        pushSpark(DashCards.blocks, nBlk)
+                        pushSpark(DashCards.seeds, nSd)
+
+                        if RefDotsLbl then
+                            RefDotsLbl.Text = table.concat({
+                                refDot("World", Refs.World ~= nil),
+                                refDot("Inventory", Refs.inventoryOK(Refs.Inv)),
+                                refDot("State", Refs.State ~= nil),
+                                refDot("Punch", type(Refs.Punch) == "function"),
+                                refDot("Drops", Drops.list ~= nil),
+                                refDot("Trees", Refs.Trees ~= nil),
+                            }, "   ")
+                        end
+                    end)
+                end
+
                 local ovLines = {
-                    ("World    : %s  (%d,%d)  |  Ping: %d ms"):format(wn ~= "" and wn or "-", px or 0, py or 0, pingMs),
-                    ("Sesi     : %s  |  Aktif: %d fitur  |  Gems: %s"):format(fmtDur(elapsed), activeCount, g and fmtNum(g) or "-"),
+                    ("World : %s (%d,%d) | Ping: %d ms | Sesi: %s | Aktif: %d"):format(
+                        wn ~= "" and wn or "-", px or 0, py or 0, pingMs, fmtDur(elapsed), activeCount),
                 }
                 if Build.Running then
-                    ovLines[#ovLines + 1] = ("DirtFarm : %d%% (%d/%d) | %s"):format(dirtPct, dirtDone, dirtTotal, tostring(Build.Status or "-"))
+                    ovLines[#ovLines + 1] = ("DirtFarm : %s %d%% (%d/%d)"):format(textBar(dirtDone, dirtTotal), dirtPct, dirtDone, dirtTotal)
                 elseif Pabrik.Running then
                     ovLines[#ovLines + 1] = ("Pabrik   : Putaran #%d | %s"):format(Pabrik.Session or 1, tostring(Pabrik.Phase or "-"))
                 elseif State.Running then
@@ -15806,26 +16114,16 @@ do (function()
                     pcall(function() UI.DashOverview:SetDesc(ovTxt) end)
                 end
 
-                local base = Stats.Base or {}
-                local dGems = (g and Stats.Gems0) and (g - Stats.Gems0) or 0
-                local dBrk  = (State.Broken or 0) - (base.broken or 0)
-                local dPlc  = (State.Placed or 0) - (base.placed or 0)
-                local dCol  = (State.Collected or 0) - (base.collected or 0)
-                local dHarv = (Farmer.Harvested or 0) + (Pabrik.Harvested or 0) - (base.harvested or 0)
-                local dPlnt = (Farmer.Planted or 0) + (Pabrik.Planted or 0) - (base.planted or 0)
-                local selBlk = State.SelectedId or Pabrik.BlockId or Build.BlockId
-                local selSd  = Pabrik.SeedId or (selBlk and Auto.seedOfBlock(selBlk))
-
+                local mxAct = math.max(1, dBrk, dPlc, dCol, dHarv, dPlnt)
                 local stTxt = table.concat({
-                    ("Gems            : %s  (%s%s, %s/jam)"):format(g and fmtNum(g) or "-", dGems >= 0 and "+" or "", fmtNum(dGems), fmtNum(dGems / hours)),
-                    ("Blocks broken   : %s  (%s/jam)"):format(fmtNum(dBrk), fmtNum(dBrk / hours)),
-                    ("Blocks placed   : %s  (%s/jam)"):format(fmtNum(dPlc), fmtNum(dPlc / hours)),
-                    ("Drops collected : %s  (%s/jam)"):format(fmtNum(dCol), fmtNum(dCol / hours)),
-                    ("Trees harvested : %s  (%s/jam)"):format(fmtNum(dHarv), fmtNum(dHarv / hours)),
-                    ("Seeds planted   : %s  (%s/jam)"):format(fmtNum(dPlnt), fmtNum(dPlnt / hours)),
-                    ("Di tas          : %s x%d  |  %s x%d"):format(
-                        selBlk and itemName(selBlk) or "-", selBlk and invCount(selBlk) or 0,
-                        selSd and itemName(selSd) or "-", selSd and invCount(selSd) or 0),
+                    ("Gems     %s  %s (%s%s | %s/jam)"):format(textBar(math.max(0, dGems), math.max(100, dGems)), g and fmtNum(g) or "-", dGems >= 0 and "+" or "", fmtNum(dGems), fmtNum(dGems / hours)),
+                    ("Broken   %s  %s (%s/jam)"):format(textBar(dBrk, mxAct), fmtNum(dBrk), fmtNum(dBrk / hours)),
+                    ("Placed   %s  %s (%s/jam)"):format(textBar(dPlc, mxAct), fmtNum(dPlc), fmtNum(dPlc / hours)),
+                    ("Collect  %s  %s (%s/jam)"):format(textBar(dCol, mxAct), fmtNum(dCol), fmtNum(dCol / hours)),
+                    ("Harvest  %s  %s (%s/jam)"):format(textBar(dHarv, mxAct), fmtNum(dHarv), fmtNum(dHarv / hours)),
+                    ("Plant    %s  %s (%s/jam)"):format(textBar(dPlnt, mxAct), fmtNum(dPlnt), fmtNum(dPlnt / hours)),
+                    ("Tas      %s  %s x%d | %s x%d"):format(textBar(nBlk, 200),
+                        selBlk and itemName(selBlk) or "-", nBlk, selSd and itemName(selSd) or "-", nSd),
                 }, "\n")
                 if UI.DashStats and stTxt ~= lastSt then
                     lastSt = stTxt
@@ -15837,16 +16135,7 @@ do (function()
                 table.sort(top, function(a, b) return a.n > b.n end)
                 local tops = {}
                 for i = 1, math.min(4, #top) do tops[i] = itemName(top[i].id) .. " x" .. fmtNum(top[i].n) end
-                local rfTxt = table.concat({
-                    "Top collected : " .. (#tops > 0 and table.concat(tops, ", ") or "-"),
-                    ("World:%s | Inv:%s | State:%s | Punch:%s | Drops:%s | Trees:%s"):format(
-                        Refs.World and "OK" or "NO",
-                        Refs.inventoryOK(Refs.Inv) and "OK" or "NO",
-                        Refs.State and "OK" or "NO",
-                        type(Refs.Punch) == "function" and "OK" or "NO",
-                        Drops.list and "OK" or "NO",
-                        Refs.Trees and "OK" or "NO"),
-                }, "\n")
+                local rfTxt = "Top collected : " .. (#tops > 0 and table.concat(tops, ", ") or "-")
                 if UI.DashRefs and rfTxt ~= lastRf then
                     lastRf = rfTxt
                     pcall(function() UI.DashRefs:SetDesc(rfTxt) end)
@@ -16252,6 +16541,7 @@ Session.Cleanup = function()
     end
     pcall(function() GridGui:Destroy() end)
     pcall(function() FlyPad:Destroy() end)
+    if UI.MiniGui then pcall(function() UI.MiniGui:Destroy() end) end
     if not Session.WindowDestroying then pcall(function() Window:Destroy() end) end
 end
 
