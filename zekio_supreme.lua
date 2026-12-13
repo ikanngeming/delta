@@ -7549,8 +7549,10 @@ local function landCols(k)
     local x0 = math.clamp(math.floor(math.min(Land.X0, Land.X1)), 0, w.w - 1)
     local x1 = math.clamp(math.floor(math.max(Land.X0, Land.X1)), 0, w.w - 1)
     local cols = {}
-    if not Land.Stairs then -- tanpa pinggiran zig-zag: 1 kolom ujung kiri (x0) & kanan (x1) dibiarkan kosong
-        if x1 - x0 >= 2 then
+    if not Land.Stairs then -- tanpa pinggiran zig-zag: 2 block ujung kiri (x0, x0+1) & kanan (x1-1, x1) dikosongkan
+        if x1 - x0 >= 4 then
+            for x = x0 + 2, x1 - 2 do cols[#cols + 1] = x end
+        elseif x1 - x0 >= 2 then
             for x = x0 + 1, x1 - 1 do cols[#cols + 1] = x end
         else
             for x = x0, x1 do cols[#cols + 1] = x end
@@ -10040,14 +10042,18 @@ function Build.carveList(P)
         end
         if need then list[#list + 1] = { x = x, y = y, idx = y * W + x, kind = "fill", pass = pass, dir = direction } end
     end
+    local midX = (P.x0 + P.x1) * 0.5
     for k = 1, P.K do
         local y = P.rows[k]
         local d = ((k - 1) % 2 == 0) and 1 or -1
         pass, direction = k, d
-        local up = nil -- lubang ujung awal baris di atasnya, dibuka dari celah ini
+        local upSet = {} -- semua lubang ujung awal baris di atasnya (bisa 1 atau 2 block), dibuka dari celah ini
         if k > 1 and #P.holes[k - 1] > 0 then
-            local ph = P.holes[k - 1]
-            up = (d == -1) and ph[1] or ph[#ph]
+            for _, hx in ipairs(P.holes[k - 1]) do
+                if (d == -1 and hx <= midX) or (d == 1 and hx > midX) then
+                    upSet[hx] = true
+                end
+            end
         end
         local a, b = P.x0, P.x1
         if d == -1 then a, b = P.x1, P.x0 end
@@ -10055,12 +10061,29 @@ function Build.carveList(P)
         for x = a, b, d do
             if L[x] then fill(x, y) end -- lantai dulu, baru celah di atasnya
             add(x, y - 1, "gap")
-            if x == up then add(x, P.rows[k - 1], "hole") end
+            if upSet[x] then add(x, P.rows[k - 1], "hole") end
         end
-        -- lubang ujung akhir baris ini = jalan turun ke celah baris bawahnya
-        if k < P.K and #P.holes[k] > 0 then
-            local h = P.holes[k]
-            add((d == 1) and h[#h] or h[1], y, "hole")
+        -- semua lubang ujung akhir baris ini (1 atau 2 block) = jalan turun ke celah baris bawahnya
+        if #P.holes[k] > 0 then
+            if d == 1 then
+                for i = #P.holes[k], 1, -1 do
+                    local hx = P.holes[k][i]
+                    if hx > midX then add(hx, y, "hole") end
+                end
+            else
+                for i = 1, #P.holes[k] do
+                    local hx = P.holes[k][i]
+                    if hx <= midX then add(hx, y, "hole") end
+                end
+            end
+            -- baris paling bawah: pastikan lubang sisi sebaliknya juga ikut digali
+            if k == P.K then
+                for _, hx in ipairs(P.holes[k]) do
+                    if (d == 1 and hx <= midX) or (d == -1 and hx > midX) then
+                        add(hx, y, "hole")
+                    end
+                end
+            end
         end
     end
     return list
@@ -14329,7 +14352,7 @@ do (function()
     safe(function()
         lShape:Toggle({
             Title = "Pinggiran zig-zag (tangga kiri/kanan)",
-            Desc = "Aktif = tangga zig-zag kiri/kanan | Mati = 1 kolom ujung kiri & kanan dikosongkan (x0+1..x1-1), naik-turun pecah & pasang lagi",
+            Desc = "Aktif = tangga zig-zag kiri/kanan | Mati = 2 block ujung kiri & kanan dikosongkan/dihancurkan (x0+2..x1-2), naik-turun pecah & pasang lagi",
             Value = Land.Stairs,
             Callback = function(on)
                 Land.Stairs = on
@@ -14420,7 +14443,7 @@ do (function()
                         "Status   : " .. (Build.Running and "JALAN" or "BERHENTI") .. " - " .. Build.Phase,
                         (#rows > 0) and ("Bentuk   : %d baris (y %d-%d), x %d-%d, 1 kosong per baris, %s"):format(
                             #rows, rows[1], rows[#rows], math.min(Land.X0, Land.X1), math.max(Land.X0, Land.X1),
-                            Land.Stairs and "pinggiran zig-zag" or "1 kolom ujung kiri & kanan kosong")
+                            Land.Stairs and "pinggiran zig-zag" or "2 block ujung kiri & kanan kosong")
                             or "Bentuk   : tidak ada baris yang muat (Y atas terlalu bawah)",
                         ("Block    : %s | punya %d | butuh %d%s"):format(Build.BlockId and itemName(Build.BlockId) or "-",
                             have, info.need, (info.need > have) and (" (kurang " .. (info.need - have) .. ")") or " (cukup)"),
