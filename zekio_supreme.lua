@@ -10305,34 +10305,47 @@ function Build.stepVertical(targetY, live)
             task.wait(0.03)
         end
     else
-        local jumped = false
-        while isLive() and os.clock() - t0 < 2.0 do
+        local jumped, jumpAt, tries = false, 0, 0
+        while isLive() and os.clock() - t0 < 3.2 and tries < 4 do
             local cur = playerState()
             if not cur or cur.dead then break end
             local cy = floor(cur.y - 0.475)
             if cy <= hy - 1 and cur.grounded then break end
             if not jumped then
                 local dx = (hx + 0.5) - cur.x
-                if abs(dx) > 0.25 and cur.grounded then
+                if not cur.grounded then
+                    AutoInput.left, AutoInput.right, AutoInput.jump = false, false, false
+                elseif abs(dx) > 0.12 then
                     AutoInput.left = dx < 0
                     AutoInput.right = dx > 0
                     AutoInput.jump = false
+                elseif abs(cur.vx or 0) > 1.0 then
+                    AutoInput.left, AutoInput.right, AutoInput.jump = false, false, false
                 else
                     AutoInput.left, AutoInput.right = false, false
                     AutoInput.jump = true
-                    jumped = true
+                    jumped, jumpAt, tries = true, os.clock(), tries + 1
                 end
             else
-                -- Tahan lompat sampai kepala melewati atap hy, lalu geser ke samping untuk mendarat
-                AutoInput.jump = cur.y > hy + 0.15 and (cur.vy or 0) <= 0.4
-                if cur.y <= hy + 0.45 then
-                    AutoInput.right = side > 0
-                    AutoInput.left = side < 0
+                -- Jika jatuh kembali ke lantai bawah setelah lompat, ulangi centering & lompat lagi
+                if cur.grounded and cy >= sy and os.clock() - jumpAt > 0.28 then
+                    jumped = false
+                    AutoInput.left, AutoInput.right, AutoInput.jump = false, false, false
                 else
-                    AutoInput.left, AutoInput.right = false, false
+                    -- Tahan lompat penuh sampai kaki melewati permukaan atas hy, baru geser ke samping
+                    AutoInput.jump = cur.y > hy + 0.02 and (cur.vy or 0) <= 0.6
+                    if cur.y <= hy + 0.14 then
+                        AutoInput.right = side > 0
+                        AutoInput.left = side < 0
+                    else
+                        -- jaga tetap di tengah lubang saat sedang naik
+                        local dx = (hx + 0.5) - cur.x
+                        AutoInput.left = dx < -0.14
+                        AutoInput.right = dx > 0.14
+                    end
                 end
             end
-            task.wait(0.03)
+            task.wait(0.025)
         end
     end
     releaseInput()
@@ -10354,7 +10367,10 @@ function Build.stepVertical(targetY, live)
             end
         end
     end
-    return true
+    local finalS = playerState()
+    if not finalS then return false end
+    local finalY = floor(finalS.y - 0.475)
+    return goDown and (finalY >= hy + 1) or (finalY <= hy - 1)
 end
 
 -- Jalan (A*) ke tempat yang menjangkau salah satu target.
@@ -11008,26 +11024,39 @@ function Build.produceStep(o)
     return "idle", nxt, n
 end
 
--- Cari & pungut drop block / seed di SELURUH world (tidak hanya di dalam kotak Dirt Farm)
+-- Cek cepat apakah masih ada drop item (block / seed / semua) di world ini
+function Build.hasWorldDrop(ids)
+    if not Drops.list then return false end
+    local w = Refs.World
+    if not w then return false end
+    local zone = Pabrik.Zone
+    if zone and zone.world ~= rawget(w, "name") then zone = nil end
+    for _, d in ipairs(Drops.snapshot()) do
+        if d.n > 0 and not d.display
+            and d.x >= 0 and d.y >= 0 and d.x < w.w and d.y < w.h
+            and not solidAt(floor(d.x), floor(d.y))
+            and (not ids or ids[d.id] == true)
+            and not (zone and abs(d.x - zone.x) <= 2.5 and abs(d.y - zone.y) <= 2.5)
+            and (d.id == 112 or Drops.room(d.id) > 0) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Cari & pungut drop block / seed / semua item di SELURUH world (tidak hanya di dalam kotak Dirt Farm)
 function Build.sweepWorld(live, ids, maxSec)
     if not Drops.list then return 0 end
     local w = Refs.World
     if not w then return 0 end
     local zone = Pabrik.Zone
     if zone and zone.world ~= rawget(w, "name") then zone = nil end
-    local found = false
-    for _, d in ipairs(Drops.snapshot()) do
-        if d.n > 0 and not d.display and (not ids or ids[d.id] == true)
-            and not (zone and abs(d.x - zone.x) <= 2.5 and abs(d.y - zone.y) <= 2.5) then
-            found = true
-            break
-        end
-    end
-    if not found then return 0 end
+    if not Build.hasWorldDrop(ids) then return 0 end
     return Move.fetchDrops(function() return live() and not Build.lavaTarget() end, 999, function(d)
         return (not ids or ids[d.id] == true)
             and not (zone and abs(d.x - zone.x) <= 2.5 and abs(d.y - zone.y) <= 2.5)
-    end, maxSec or 35)
+            and (d.id == 112 or Drops.room(d.id) > 0)
+    end, maxSec or 45)
 end
 
 -- Bersihkan drop di dalam lahan PER BARIS (scan daftar drop game), seperti main manual:
@@ -11085,12 +11114,11 @@ local function buildLoop(runId)
             if r ~= "none" then noneAt = nil end
         end
         if r == "none" and #carve == 0 and not o.dugSwept then
-            -- Ambil bahan hanya jika kurang. Jangan menyusuri seluruh world
-            -- lalu kembali ke awal sebelum pemasangan yang sebenarnya sudah bisa jalan.
+            -- Pastikan SEMUA item hasil galian (block, seed, gems, dll.) diambil dulu sebelum mulai pasang block!
             o.dugSwept, o.sweptAt = true, os.clock()
-            if invCount(Build.BlockId) < info.need then
-                Build.Phase = "Ambil block sisa galian yang masih dibutuhkan"
-                Build.sweep(P, live, { [Build.BlockId] = true }, 30)
+            if Build.hasWorldDrop(nil) then
+                Build.Phase = "Ambil semua item drop sebelum pasang block"
+                Build.sweepWorld(live, nil, 60)
             end
             continue
         end
@@ -11151,24 +11179,24 @@ local function buildLoop(runId)
                     noneAt = nil
                 end
             elseif not seed then
-                if os.clock() - (o.worldSweepAt or -1e9) > 15 then
-                    o.worldSweepAt = os.clock()
-                    Build.Phase = "Block habis: cari drop block di seluruh world"
-                    local got = Build.sweepWorld(live, { [Build.BlockId] = true }, 35)
-                    if (got or 0) > 0 or invCount(Build.BlockId) > reserve then continue end
+                local wantBlk = { [Build.BlockId] = true }
+                if Build.hasWorldDrop(wantBlk) then
+                    Build.Phase = "Block habis: ambil semua drop block di world dulu"
+                    Build.sweepWorld(live, wantBlk, 45)
+                    if invCount(Build.BlockId) > reserve or Build.hasWorldDrop(wantBlk) then continue end
                 end
-                Build.stop(("Block habis, masih kurang %d (seed-nya tidak ketemu)"):format(info.need))
+                Build.stop(("Block habis di tas & world, masih kurang %d (seed-nya tidak ketemu)"):format(info.need))
                 break
             else
-                -- 3) PRODUKSI (sebelum produksi, cari dulu drop block & seed di seluruh world!)
+                -- 3) PRODUKSI (sebelum produksi, pastikan semua drop block & seed di world sudah diambil!)
                 if phase ~= "produksi" then
-                    if os.clock() - (o.worldSweepAt or -1e9) > 15 then
+                    local wantIds = { [Build.BlockId] = true }
+                    if seed then wantIds[seed] = true end
+                    if Build.hasWorldDrop(wantIds) and os.clock() - (o.worldSweepAt or -1e9) > 10 then
                         o.worldSweepAt = os.clock()
-                        Build.Phase = "Block habis: cari drop block & seed di seluruh world"
-                        local wantIds = { [Build.BlockId] = true }
-                        if seed then wantIds[seed] = true end
-                        local got = Build.sweepWorld(live, wantIds, 35)
-                        if (got or 0) > 0 or invCount(Build.BlockId) > reserve then continue end
+                        Build.Phase = "Block habis: ambil drop block & seed di world dulu"
+                        Build.sweepWorld(live, wantIds, 45)
+                        if invCount(Build.BlockId) > reserve then continue end
                     end
                     phase = "produksi"
                     o.phase, o.rowK = nil, nil
@@ -11195,18 +11223,18 @@ local function buildLoop(runId)
                     local pr, nextReady, nReady = Build.produceStep(o)
                     if pr ~= "idle" then o.stuckAt = nil end
                     if pr == "idle" then
-                        -- Jika seed atau block habis saat produksi, cari drop seed & block di seluruh world dulu
-                        if (invCount(seed) <= 0 or have <= 0) and os.clock() - (o.worldSweepAt or -1e9) > 15 then
-                            o.worldSweepAt = os.clock()
-                            Build.Phase = "Seed/block habis: cari drop di seluruh world"
-                            local wantIds = { [Build.BlockId] = true, [seed] = true }
-                            local got = Build.sweepWorld(live, wantIds, 35)
-                            if (got or 0) > 0 or invCount(seed) > 0 or invCount(Build.BlockId) > have then
+                        -- Pastikan TIDAK ADA lagi drop seed maupun block di world sebelum boleh berhenti!
+                        local wantIds = { [Build.BlockId] = true, [seed] = true }
+                        if (invCount(seed) <= 0 or invCount(Build.BlockId) <= 0) and Build.hasWorldDrop(wantIds) then
+                            Build.Phase = "Masih ada drop seed/block di world: mengambil..."
+                            Build.sweepWorld(live, wantIds, 45)
+                            if invCount(seed) > 0 or invCount(Build.BlockId) > 0 or Build.hasWorldDrop(wantIds) then
                                 continue
                             end
                         end
-                        if not nextReady and (nReady or 0) == 0 and invCount(seed) <= 0 and invCount(Build.BlockId) <= 0 then
-                            Build.stop("Seed & block habis di tas dan world. Butuh " .. info.need .. " block")
+                        if not nextReady and (nReady or 0) == 0 and invCount(seed) <= 0 and invCount(Build.BlockId) <= 0
+                            and not Build.hasWorldDrop(wantIds) then
+                            Build.stop("Seed & block benar-benar habis di tas dan world. Butuh " .. info.need .. " block")
                             break
                         end
                         if (nReady or 0) > 0 then
