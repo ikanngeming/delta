@@ -9950,15 +9950,13 @@ local function overlapsPlayer(x, y, s)
     return x + 1 > s.x - 0.3 and x < s.x + 0.3 and y + 1 > s.y - 0.95 and y < s.y
 end
 
--- Batas jangkauan pasang block Dirt Farm: maks 5 tile ke atas (dy >= -5)
--- dan maks 4 tile ke bawah (dy <= 4) agar tidak pernah gagal pasang karena kejauhan.
+-- Batas jangkauan pasang block Dirt Farm: kotak 5x5 di sekitar karakter (maks 2 tile kiri/kanan/atas/bawah)
 local function buildReaches(s, tx, ty, R)
     if not s then return false end
-    local _, sy = startNode(s)
-    local dy = ty - sy
-    if dy < -5 or dy > 4 then return false end
-    local maxR = math.min(R or (buildReach() - 0.08), 5)
-    return abs(tx + 0.5 - s.x) <= maxR and abs(ty + 0.5 - (s.y - 0.475)) <= math.max(maxR, 5.2)
+    local sx, sy = startNode(s)
+    if abs(tx - sx) > 2 or abs(ty - sy) > 2 then return false end
+    local maxR = math.min(R or (buildReach() - 0.08), 2.5)
+    return abs(tx + 0.5 - s.x) <= maxR and abs(ty + 0.5 - (s.y - 0.475)) <= maxR
 end
 
 local function placeBuild(t, s)
@@ -10581,7 +10579,7 @@ function Build.carveStep(P, list, live)
         if not skipped(Build.Skip, t.idx) and #goals < 8 then goals[#goals + 1] = t end
     end
     if #goals == 0 then return "none" end
-    local r = Build.goNear(goals, math.min(punchReach(), buildReach(), 4.1) - 0.35, nil, goals[1].kind == "fill")
+    local r = Build.goNear(goals, math.min(punchReach(), buildReach(), goals[1].kind == "fill" and 2.35 or 4.1) - 0.35, nil, goals[1].kind == "fill")
     if r == "nopath" then
         -- Kelompok ini ditunda; jika semua tile gali yang tersisa sudah dilewati, kembalikan "none"
         -- agar buildLoop langsung lanjut ke fase pasang block bagian atas!
@@ -10707,7 +10705,7 @@ function Build.placeStep(P)
     if done > 0 then return "work" end
     if invCount(Build.BlockId) <= (Build.Reserve or 0) then return "none" end
 
-    local RR = math.min(buildReach() - 0.35, 3.8)
+    local RR = math.min(buildReach() - 0.35, 2.0)
     if Land.Stairs then
         -- mode zig-zag: naik ke baris ini lalu pasang ke depan (baris jadi jembatan)
         if hasAny and not under then
