@@ -10206,9 +10206,9 @@ function Build.stepVertical(targetY, live)
     local hy = goDown and (sy + 1) or (sy - 1)
     if hy < 0 or hy >= w.h then return false end
 
-    -- Cari 1 tile block yang bisa dipecah di sekitar sx
+    -- Cari 1 tile block yang bisa dipecah di sekitar sx (termasuk jika sedang di lubang pinggir 2 kolom)
     local hx, origId, side = nil, nil, nil
-    for _, dx in ipairs({ 0, 1, -1 }) do
+    for _, dx in ipairs({ 0, 1, -1, 2, -2, 3, -3, 4, -4 }) do
         local cx = sx + dx
         if cx >= 0 and cx < w.w then
             local id = fgIdAt(cx, hy)
@@ -10234,6 +10234,18 @@ function Build.stepVertical(targetY, live)
     local function isLive()
         if live then return live() and alive() and Refs.World == w end
         return Build.Running and alive() and Refs.World == w
+    end
+
+    -- Jika block lubang agak jauh di samping (misal habis gali di ujung kosong 2 block), jalan mendekat dulu
+    if abs(hx - sx) > 1 then
+        local standX = hx
+        if not solidAt(standX, sy + 1) then
+            standX = solidAt(hx + 1, sy + 1) and (hx + 1) or (solidAt(hx - 1, sy + 1) and (hx - 1) or sx)
+        end
+        if standX ~= sx then
+            walkTo(standX, sy, 8, function() return not isLive() end)
+            if not isLive() then releaseInput(); return false end
+        end
     end
 
     -- 1. Pecah block penghalang
@@ -10339,7 +10351,8 @@ function Build.goNear(targets, R, maxY, noSelf)
     setMoveStatus(("Cari jalan A* ke (%d,%d)"):format(f.x, f.y))
     local path = astar(sx, sy, goals, f.x, f.y, R, false)
     if not path then
-        if not Land.Stairs and abs(f.y - sy) >= 2 and Build.stepVertical(f.y) then
+        local targetY = maxY or f.y
+        if not Land.Stairs and abs(targetY - sy) >= 2 and Build.stepVertical(targetY) then
             return "move"
         end
         releaseInput()
@@ -10547,9 +10560,14 @@ function Build.carveStep(P, list, live)
     if #goals == 0 then return "none" end
     local r = Build.goNear(goals, math.min(punchReach(), buildReach(), 4.1) - 0.35, nil, goals[1].kind == "fill")
     if r == "nopath" then
-        -- Kelompok ini saja ditunda; jangan tandai seluruh baris gagal.
-        for _, t in ipairs(goals) do skipTile(Build.Skip, t.idx, 5) end
-        return "move"
+        -- Kelompok ini ditunda; jika semua tile gali yang tersisa sudah dilewati, kembalikan "none"
+        -- agar buildLoop langsung lanjut ke fase pasang block bagian atas!
+        for _, t in ipairs(goals) do skipTile(Build.Skip, t.idx, 15) end
+        local now2 = os.clock()
+        for _, t in ipairs(list) do
+            if not skipped(Build.Skip, t.idx, now2) then return "move" end
+        end
+        return "none"
     end
     return r
 end
