@@ -11249,6 +11249,7 @@ Auto.autoEnd = autoEnd
 Auto.playerState = playerState
 Auto.canTry = canTry
 Auto.takeDrop = takeDrop
+Auto.visitDrop = Move.visitDrop
 Auto.CAP = CAP
 end)() end -- do (gerak otomatis)
 
@@ -15888,7 +15889,7 @@ do (function()
             S.Status = ("Ambil %s di (%d,%d)"):format(itemName(targetId), floor(best.x), floor(best.y))
             takeNearby()
             if live() and Refs.World == w and invCount(targetId) <= before then
-                pcall(Move.visitDrop, best, cancel)
+                pcall(Auto.visitDrop, best, cancel)
             end
             Auto.releaseInput()
             if not live() or Refs.World ~= w then continue end
