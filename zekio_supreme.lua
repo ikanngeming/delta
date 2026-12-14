@@ -12647,7 +12647,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
 
     local function anyRunning()
         return State.Running or Clear.Running or Farmer.Running or Splice.Running or Spam.On
-            or Pabrik.Running or Build.Running
+            or Pabrik.Running or Build.Running or (Auto.Storage and Auto.Storage.Running)
     end
 
     -- Catat aktivitas yang sedang jalan (untuk dilanjutkan nanti)
@@ -12656,6 +12656,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         return {
             farm = State.Running and not State.Override, clear = Clear.Running, farmer = Farmer.Running,
             spam = Spam.On, splice = Splice.Running, pabrik = Pabrik.Running, build = Build.Running,
+            storage = Auto.Storage and Auto.Storage.Running or false,
             world = worldName(), tx = tx, ty = ty,
         }
     end
@@ -12700,27 +12701,42 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     -- Masuk world lewat menu game (sama seperti ketik nama world lalu Enter)
     local function enterWorld(name, live)
         if live and not live() then return false, "Perjalanan dibatalkan" end
+        name = tostring(name or ""):upper():gsub("[^A-Z0-9]", "")
+        if name == "" then return false, "nama world tidak diketahui" end
+        if not Refs.World then pcall(findRefs) end
         local w = Refs.World
-        if not w or name == "" then return false, "nama world tidak diketahui" end
+        if not w then return false, "data world belum terhubung" end
         local oldFg = rawget(w, "fg")
+        local wasOut = (worldName() == "" or Auto.here() == nil)
         local m = Refs.Menu
+        local called, lastErr = false, nil
         if m and type(rawget(m, "enter")) == "function" then
             local ok, err = pcall(m.enter, name)
-            if live and not ok then return false, tostring(err) end
-        elseif type(rawget(w, "enter")) == "function" then
-            local ok, res, msg = pcall(w.enter, name)
-            if ok and not res then return false, strip(msg) end
-        else
-            return false, "fungsi masuk world tidak ketemu"
+            if ok then called = true else lastErr = tostring(err) end
         end
-        -- berhasil kalau data world sudah diganti yang baru
+        if not called and type(rawget(w, "joinSafely")) == "function" then
+            local ok, res, msg = pcall(w.joinSafely, name)
+            if ok and res ~= false then called = true else lastErr = strip(msg or res) end
+        end
+        if not called and type(rawget(w, "enter")) == "function" then
+            local ok, res, msg = pcall(w.enter, name)
+            if ok and res ~= false then called = true else lastErr = strip(msg or res) end
+        end
+        if not called then
+            return false, lastErr or "fungsi masuk world tidak ketemu"
+        end
+        -- berhasil kalau data world sudah diganti yang baru, atau dari luar world berhasil masuk lagi
         local t0 = os.clock()
-        while alive() and os.clock() - t0 < 8 do
+        while alive() and os.clock() - t0 < 12 do
             if live and not live() then return false, "Perjalanan dibatalkan" end
             local current = Refs.World
-            if live and current and current ~= w and rawget(current, "name") == name
+            if current and current ~= w and rawget(current, "name") == name
                 and type(rawget(current, "fg")) == "table" then return true end
-            if rawget(w, "fg") ~= oldFg then return true end
+            if rawget(w, "fg") ~= oldFg and type(rawget(w, "fg")) == "table" then return true end
+            if wasOut and os.clock() - t0 >= 0.8 and rawget(w, "name") == name
+                and type(rawget(w, "fg")) == "table" and Auto.here() ~= nil then
+                return true
+            end
             task.wait(0.25)
         end
         return false, "world penuh / dikunci / gagal"
@@ -12745,6 +12761,8 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             if stillBack(token) then Build.start() end
         elseif saved.pabrik then
             if stillBack(token) then Pabrik.start() end
+        elseif saved.storage then
+            if stillBack(token) and Auto.Storage and Auto.Storage.start then Auto.Storage.start() end
         elseif saved.farm then
             -- Auto Farm memakai tile di sekitar karakter, jadi harus balik ke posisi awal
             local hx, hy = Auto.here()
@@ -14995,16 +15013,30 @@ do (function()
     local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
     local PENDING = "KzoyzOpus/rejoin_" .. tostring(LocalPlayer.UserId) .. ".json"
 
-    -- catat aktivitas selagi masih jalan
+    -- Deteksi apakah karakter sedang berada DI LUAR world (layar pilih world / baru terlempar)
+    local function isOutsideWorld()
+        if not Refs.World then return true end
+        local wn = Guard.worldName and Guard.worldName() or ""
+        if wn == "" then return true end
+        if type(rawget(Refs.World, "fg")) ~= "table" then return true end
+        if Auto.here() == nil then return true end
+        return false
+    end
+
+    -- catat aktivitas & world terakhir selagi masih di dalam world
     task.spawn(function()
         while alive() do
             local now = os.clock()
             local wn = Guard.worldName and Guard.worldName() or ""
-            if wn ~= "" and not Pabrik.Traveling then Rejoin.LastWorld = wn end
-            if Guard.anyRunning and Guard.anyRunning() and Guard.Mode == "idle" then
+            local inside = not isOutsideWorld()
+            if inside and wn ~= "" and not Pabrik.Traveling then
+                Rejoin.LastWorld = wn
+                Rejoin.WasInWorld = wn
+            end
+            if inside and Guard.anyRunning and Guard.anyRunning() and Guard.Mode == "idle" then
                 Rejoin.Last = Guard.snapshot()
                 Rejoin.LastAt = now
-            elseif now - Rejoin.LastAt > 3 and Guard.Mode == "idle" and wn ~= "" then
+            elseif inside and now - Rejoin.LastAt > 3 and Guard.Mode == "idle" and wn ~= "" then
                 -- masih di world tapi aktivitas dihentikan sendiri: jangan dilanjutkan
                 Rejoin.Last = nil
             end
@@ -15021,32 +15053,42 @@ do (function()
         Guard.resumeSaved(saved)
     end
 
-    -- ===== terlempar dari world =====
+    -- ===== terlempar dari world (event WorldClosed) =====
     local function onWorldClosed(msg)
         if not (Rejoin.On and Rejoin.World) or Rejoin.Busy or Pabrik.Traveling then return end
         if Guard.Mode == "away" or Guard.Mode == "out" then return end -- Penjaga yang keluar
         local saved = Rejoin.Last
-        if not saved or saved.world == "" or os.clock() - Rejoin.LastAt > 10 then return end
+        if saved and os.clock() - (Rejoin.LastAt or 0) > 60 then saved = nil end
+        local targetW = (saved and saved.world ~= "" and saved.world) or Rejoin.targetWorld()
+        if targetW == "" then return end
         Rejoin.Busy = true
         task.spawn(function()
             Guard.stopAll()
             local text = tostring(msg or ""):gsub("`.", "")
-            Rejoin.Status = "Terlempar dari " .. saved.world .. ". Masuk lagi..."
-            Hook.send("rejoin", "Terlempar dari world " .. saved.world .. (text ~= "" and (" (" .. text .. ")") or ""))
-            task.wait(Rejoin.DelaySec + 1.5) -- tunggu animasi pintu selesai
-            for try = 1, 3 do
+            Rejoin.Status = "Terlempar dari " .. targetW .. ". Masuk lagi..."
+            Hook.send("rejoin", "Terlempar dari world " .. targetW .. (text ~= "" and (" (" .. text .. ")") or ""))
+            task.wait(math.max(2, Rejoin.DelaySec) + 1.5) -- tunggu animasi pintu selesai
+            for try = 1, 5 do
                 if not (alive() and Rejoin.On) then break end
-                local ok, err = Guard.enterWorld(saved.world)
+                local ok, err = Guard.enterWorld(targetW)
                 if ok then
                     task.wait(1.5)
-                    resume(saved, "Masuk lagi")
+                    if saved and saved.world == targetW then
+                        resume(saved, "Masuk lagi")
+                    else
+                        Guard.afterEnter()
+                        Rejoin.Count += 1
+                        Rejoin.Status = "Masuk lagi ke " .. targetW .. " berhasil"
+                        notify("Auto Reconnect", Rejoin.Status, 4)
+                        Hook.send("rejoin", Rejoin.Status)
+                    end
                     Rejoin.Busy = false
                     return
                 end
-                Rejoin.Status = ("Gagal masuk (%d/3): %s"):format(try, tostring(err))
-                task.wait(10)
+                Rejoin.Status = ("Gagal masuk (%d/5): %s"):format(try, tostring(err))
+                task.wait(6)
             end
-            Rejoin.Status = "Gagal masuk lagi ke " .. saved.world
+            Rejoin.Status = "Gagal masuk lagi ke " .. targetW .. " (akan dicoba otomatis lagi)"
             notify("Auto Reconnect", Rejoin.Status, 5)
             Hook.send("rejoin", Rejoin.Status)
             Rejoin.Busy = false
@@ -15142,24 +15184,26 @@ do (function()
         end)
     end
 
+    -- Pemantau keluar world tiba-tiba (jalan meski event WorldClosed tidak terkirim oleh server!)
     task.spawn(function()
         local outSince = nil
         while alive() do
-            task.wait(2)
-            local out = Guard.worldName() == ""
-            local free = Rejoin.On and Rejoin.Keep and not Rejoin.Busy and not Rejoin.Leaving and not Pabrik.Traveling
+            task.wait(1.5)
+            local out = isOutsideWorld()
+            local wantAutoBack = Rejoin.On and (Rejoin.Keep or (Rejoin.World and (Rejoin.WasInWorld or "") ~= ""))
+            local free = wantAutoBack and not Rejoin.Busy and not Rejoin.Leaving and not Pabrik.Traveling
                 and Guard.Mode == "idle"
             if not (out and free) then
                 outSince = nil
             else
                 outSince = outSince or os.clock()
                 local world = Rejoin.targetWorld()
-                if world ~= "" and os.clock() - outSince >= Rejoin.DelaySec then
+                if world ~= "" and os.clock() - outSince >= math.max(2, Rejoin.DelaySec or 5) then
                     outSince = nil
                     Rejoin.Busy = true
                     local saved = Rejoin.Last
-                    if saved and (saved.world ~= world or os.clock() - Rejoin.LastAt > 600) then saved = nil end
-                    Rejoin.Status = "Di luar world, masuk ke " .. world .. "..."
+                    if saved and (saved.world ~= world or os.clock() - (Rejoin.LastAt or 0) > 600) then saved = nil end
+                    Rejoin.Status = "Keluar world tiba-tiba, masuk lagi ke " .. world .. "..."
                     enterAndResume(world, saved, "Kembali otomatis")
                     Rejoin.Busy = false
                 end
