@@ -10648,7 +10648,7 @@ function Build.placeStep(P)
         if done >= 2 then break end
         local cur = playerState()
         if not cur or not cur.grounded then break end
-        if buildReaches(cur, t.x, t.y, R) and (onRow or under or entry[t.x]) then
+        if buildReaches(cur, t.x, t.y, R) and (not Land.Stairs or onRow or under or entry[t.x]) then
             if fgIdAt(t.x, t.y) ~= 0 then
                 -- tile lahan berisi pohon / lava / hiasan: pecah dulu
                 if not canWorkAt(t.x, t.y) then
@@ -10685,15 +10685,16 @@ function Build.placeStep(P)
     if invCount(Build.BlockId) <= (Build.Reserve or 0) then return "none" end
 
     local RR = math.min(buildReach() - 0.35, 3.8)
-    -- naik ke baris ini lalu pasang ke depan (baris jadi jembatan)
-    if hasAny and not under then
+    -- Mode zig-zag: naik ke baris ini lalu pasang ke depan (baris jadi jembatan).
+    -- Mode tanpa zig-zag: pasang langsung dari baris bawahnya tanpa memaksa naik ke ujung 1 block.
+    if Land.Stairs and hasAny and not under then
         local r = Build.goNear(T, RR, y - 1, true)
         if r ~= "nopath" then return r end
         Build.Under[k] = now + 60 -- tidak bisa naik ke baris ini: sementara pasang dari bawah
         under = true
     end
-    -- belum ada pijakan: ke ujung tangga, pasang block pertama baris dari sana
-    if not under then
+    -- belum ada pijakan (khusus zig-zag): ke ujung tangga, pasang block pertama baris dari sana
+    if Land.Stairs and not under then
         local E = {}
         for _, t in ipairs(T) do
             if entry[t.x] then E[#E + 1] = t end
