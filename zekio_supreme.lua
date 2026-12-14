@@ -10764,7 +10764,7 @@ function Build.cfg(o, harvest, plant)
         skip = Build.FieldSkip,
         hms = Farmer.HarvestMs,
         pms = Farmer.PlantMs,
-        area = inLandRect,       -- hanya pohon di lahan (baris per baris)
+        area = harvest and nil or inLandRect, -- panen: cari pohon siap di seluruh world | tanam: di area lahan
         plantSet = o.plantSet,   -- tanam hanya di baris produksi
         exclude = o.exclude,
         row = Build.Row,
@@ -10969,13 +10969,10 @@ function Build.bootstrap(o)
     return invCount(o.seed) > before
 end
 
--- 1 langkah produksi. Hasil: "work" | "move" | "wait" | "next" | "idle" (+ detik pohon siap, jumlah pohon siap)
--- Siklus berurutan (seperti Pabrik), tiap fase diselesaikan dulu, tidak saling potong:
---   PANEN : panen SEMUA pohon siap di lahan (baris per baris), hasilnya diambil   -> TANAM
---   TANAM : isi semua tempat kosong di baris produksi                              -> BREAK / TUNGGU
---   BREAK : seed habis & baris belum penuh: pasang-pecah di kanan karakter sampai
---           seed cukup untuk mengisi baris (atau block habis)                      -> TANAM
---   TUNGGU: tunggu pohon siap SEKALIGUS (tidak ada lagi yang siap dalam 20 dtk)   -> PANEN
+-- 1 langkah produksi (tanpa break block):
+--   PANEN : cari & panen SEMUA pohon yang sudah tumbuh/siap di seluruh world -> TANAM
+--   TANAM : tanam seed yang ada di tas ke baris produksi                     -> TUNGGU
+--   TUNGGU: tunggu pohon tumbuh & siap panen lagi                            -> PANEN
 function Build.produceStep(o)
     o.phase = o.phase or "panen"
     if o.phase == "panen" then
@@ -10993,33 +10990,19 @@ function Build.produceStep(o)
             local r = fieldStep()
             if r ~= "idle" then return r end
         end
-        if not o.broke and Build.freeSpots(o) > 0 and invCount(o.seed) <= 0 and invCount(o.block) > 0 then
-            o.phase = "break"
-        else
-            o.phase, o.broke = "tunggu", nil
-        end
+        o.phase = "tunggu"
         return "next"
     end
-    if o.phase == "break" then
-        o.broke = true -- 1 sesi break tiap putaran
-        o.bootAt = os.clock()
-        Build.bootstrap(o)
+    -- TUNGGU (cek pohon siap di seluruh world)
+    local n, nxt = readyTreeCount(true, o.seed)
+    if n > 0 then
+        o.phase = "panen"
+        return "next"
+    end
+    if invCount(o.seed) > 0 and Build.freeSpots(o) > 0 and os.clock() - (o.retryAt or 0) > 5 then
+        o.retryAt = os.clock()
         o.phase = "tanam"
-        return "work"
-    end
-    -- TUNGGU
-    local n, nxt = readyTreeCount(false, o.seed)
-    if n > 0 and (nxt == nil or nxt > 20) then
-        o.phase = "panen" -- pohon siap sekaligus
         return "next"
-    end
-    if n == 0 and nxt == nil and Build.freeSpots(o) > 0 and os.clock() - (o.retryAt or 0) > 10 then
-        -- tidak ada pohon tumbuh sama sekali (break tadi tidak dapat seed): tanam / break lagi
-        if invCount(o.seed) > 0 or (invCount(o.block) > 0 and os.clock() - (o.bootAt or 0) > 5) then
-            o.retryAt = os.clock()
-            o.phase = "tanam"
-            return "next"
-        end
     end
     return "idle", nxt, n
 end
@@ -11155,7 +11138,7 @@ local function buildLoop(runId)
                 end
                 break
             end
-            local reserve = (have >= info.need or not seed) and 0 or Build.RESERVE
+            local reserve = 0
             if phase ~= "produksi" and have > reserve then
                 -- 2) PASANG (sisakan block untuk produksi kalau masih kurang)
                 phase = "pasang"
