@@ -1,4 +1,19 @@
 -- Zekio Supreme | MAIN v5.9.27 | Performance r1
+if not game:IsLoaded() then
+    pcall(function() game.Loaded:Wait() end)
+end
+do
+    local ps = game:GetService("Players")
+    local t0 = os.clock()
+    while not ps.LocalPlayer and os.clock() - t0 < 15 do
+        task.wait(0.1)
+    end
+    local lp = ps.LocalPlayer
+    if lp and not lp:FindFirstChildOfClass("PlayerGui") then
+        pcall(function() lp:WaitForChild("PlayerGui", 15) end)
+    end
+end
+
 local G = _G
 if type(getgenv) == "function" then
     local ok, environment = pcall(getgenv)
@@ -15112,6 +15127,7 @@ end)() end
 --     atau taruh script di folder autoexec executor.
 local Rejoin = {
     On = false,
+    AutoRun = true,     -- auto-run script saat keluar / pindah world (seperti Infinite Yield)
     World = true,       -- masuk lagi kalau terlempar dari world
     Server = true,      -- rejoin kalau disconnect dari server
     DelaySec = 5,
@@ -15353,32 +15369,73 @@ do (function()
         end
     end)
 
-    -- ===== disconnect dari server =====
+    -- ===== auto-run saat keluar / pindah world & disconnect dari server (mirip Infinite Yield) =====
+    local DEFAULT_SCRIPT_URL = "https://raw.githubusercontent.com/ikanngeming/delta/main/zekio_supreme.lua"
+    local teleportQueued = false
+
+    local function getQueueFn()
+        local g = nil
+        if type(getgenv) == "function" then
+            local ok, env = pcall(getgenv)
+            if ok and type(env) == "table" then g = env end
+        end
+        return (syn and syn.queue_on_teleport)
+            or queue_on_teleport
+            or queueonteleport
+            or queueteleport
+            or (fluxus and fluxus.queue_on_teleport)
+            or (g and (g.queue_on_teleport or g.queueonteleport or g.queueteleport))
+    end
+
     local function queueScript()
-        local q = queue_on_teleport or (syn and syn.queue_on_teleport) or (fluxus and fluxus.queue_on_teleport)
-        local url = tostring(Rejoin.ScriptUrl or "")
-        if type(q) == "function" and string.sub(url, 1, 8) == "https://" then
-            pcall(q, ("loadstring(game:HttpGet(%q))()"):format(url))
-            return true
+        local q = getQueueFn()
+        local url = tostring(Rejoin.ScriptUrl or ""):gsub("^%s+", ""):gsub("%s+$", "")
+        if string.sub(url, 1, 8) ~= "https://" and string.sub(url, 1, 7) ~= "http://" then
+            url = DEFAULT_SCRIPT_URL
+            Rejoin.ScriptUrl = url
+        end
+        if type(q) == "function" then
+            local payload = ("if not game:IsLoaded() then game.Loaded:Wait() end; loadstring(game:HttpGet(%q))()"):format(url)
+            local ok = pcall(q, payload)
+            return ok
         end
         return false
     end
+
+    local function savePendingActivity(saved)
+        if not (canFile and saved and saved.world and saved.world ~= "") then return end
+        local data = {
+            world = saved.world, farm = saved.farm, clear = saved.clear, farmer = saved.farmer,
+            spam = saved.spam, splice = saved.splice, pabrik = saved.pabrik, build = saved.build,
+            vend = saved.vend, storage = saved.storage,
+            tx = saved.tx, ty = saved.ty, at = os.time(),
+        }
+        pcall(function() writefile(PENDING, HttpService:JSONEncode(data)) end)
+    end
+
+    -- Hook OnTeleport (persis seperti Infinite Yield): setiap kali keluar / pindah world atau pindah server,
+    -- script otomatis di-queue agar langsung run lagi di world/place tujuan!
+    pcall(function()
+        table.insert(Connections, LocalPlayer.OnTeleport:Connect(function()
+            if not alive() or not Rejoin.AutoRun or teleportQueued then return end
+            if Rejoin.On then
+                local saved = Rejoin.Last or (Guard.anyRunning and Guard.anyRunning() and Guard.snapshot()) or nil
+                savePendingActivity(saved)
+            end
+            if queueScript() then
+                teleportQueued = true
+            end
+        end))
+    end)
 
     local function onDisconnect(msg)
         if not (Rejoin.On and Rejoin.Server) or Rejoin.Leaving then return end
         Rejoin.Leaving = true
         local saved = Rejoin.Last or (Guard.anyRunning() and Guard.snapshot()) or nil
         local world = saved and saved.world or Guard.worldName()
-        if canFile and saved then
-            local data = {
-                world = saved.world, farm = saved.farm, clear = saved.clear, farmer = saved.farmer,
-                spam = saved.spam, splice = saved.splice, pabrik = saved.pabrik, build = saved.build,
-                vend = saved.vend, storage = saved.storage,
-                tx = saved.tx, ty = saved.ty, at = os.time(),
-            }
-            pcall(function() writefile(PENDING, HttpService:JSONEncode(data)) end)
-        end
-        local queued = queueScript()
+        savePendingActivity(saved)
+        local queued = teleportQueued or queueScript()
+        if queued then teleportQueued = true end
         Rejoin.Status = "Disconnect: rejoin..." .. (queued and "" or " (script tidak di-queue)")
         Hook.send("rejoin", "Disconnect dari server (" .. tostring(msg) .. "). Rejoin ke " .. (world ~= "" and world or "game"))
         task.spawn(function()
@@ -15435,7 +15492,10 @@ do (function()
     end
 end)() end
 
-Config.add("Reconnect", Rejoin, { "On", "World", "Server", "DelaySec", "ScriptUrl", "Keep", "Target" })
+Config.add("Reconnect", Rejoin, { "On", "AutoRun", "World", "Server", "DelaySec", "ScriptUrl", "Keep", "Target" })
+if tostring(Rejoin.ScriptUrl or ""):gsub("^%s+", "") == "" then
+    Rejoin.ScriptUrl = "https://raw.githubusercontent.com/ikanngeming/delta/main/zekio_supreme.lua"
+end
 Config.add("Discord", Hook, { "On", "Url", "Penjaga", "Stop", "Full", "Bonus", "Rejoin", "Pabrik", "ReportMin" })
 
 ---------------------------------------------------------------------
@@ -17110,6 +17170,15 @@ do (function()
 
     safe(function()
         UI.RejoinStatus = rBox:Paragraph({ Title = "Status", Desc = Rejoin.Status })
+    end)
+
+    safe(function()
+        rBox:Toggle({
+            Title = "Auto-run saat pindah / keluar world",
+            Desc = "Script otomatis jalan lagi setelah keluar atau pindah world (seperti Infinite Yield)",
+            Value = Rejoin.AutoRun,
+            Callback = function(on) Rejoin.AutoRun = on end,
+        })
     end)
 
     safe(function()
