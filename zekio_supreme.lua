@@ -515,6 +515,9 @@ local Clear = {
     Collect = true,           -- ambil drop tiap habis pecah
     Sweep = "Kiri → Kanan",   -- "Kiri → Kanan" atau "Zig-zag"
     Skip = {},                -- tile yang dilewati sementara
+    LavaSkip = {},            -- jeda singkat jika pukulan lava gagal
+    DropZone = nil,           -- lokasi drop dekat pintu respawn { world, x, y }
+    DroppedIds = {},          -- item id yang sengaja di-drop di dekat pintu respawn
     TopRow = -1,              -- baris yang sedang dibersihkan
     DirRow = nil,             -- arah zig-zag untuk baris ini
     Dir = nil,
@@ -5592,6 +5595,15 @@ local function clearCanBreak(id)
     return (it.staffHits and w and w.areas and w.areas.staff) and true or false
 end
 
+-- Deteksi lava/bahaya untuk prioritas Clear World (sama seperti Dirt Farm)
+local function clearIsLava(id)
+    local it = ItemDB[id]
+    if not it or it.kind == "seed" or not clearCanBreak(id) then return false end
+    local name = string.lower(tostring(it.name or ""))
+    return (it.lava or it.deadly or it.hurts or it.laser
+        or string.find(name, "lava", 1, true) or string.find(name, "magma", 1, true)) and true or false
+end
+
 -- Layer yang dipecah: fg dulu, lalu bg
 local function clearLayerAt(x, y)
     local w = Refs.World
@@ -5702,7 +5714,7 @@ local function bandTargets(top, bottom, dir, filter)
     return list
 end
 
--- Tile yang bisa dipukul dari sini. Pijakan kaki dipecah paling akhir.
+-- Tile yang bisa dipukul dari sini. Lava didahulukan, pijakan kaki dipecah paling akhir.
 local function clearInReach(s, bottom, dir)
     local w = Refs.World
     local W = w.w
@@ -5718,8 +5730,10 @@ local function clearInReach(s, bottom, dir)
                 local idx = ty * W + tx
                 if not skipped(Clear.Skip, idx, now) and clearLayerAt(tx, ty) then
                     if canWorkAt(tx, ty) then
+                        local fg = tileAt("fg", tx, ty)
                         list[#list + 1] = {
                             x = tx, y = ty, idx = idx,
+                            lava = (fg ~= nil and fg ~= 0 and clearIsLava(fg)) and true or false,
                             support = (ty == footRow and tx >= colA and tx <= colB),
                         }
                     else
@@ -5730,6 +5744,7 @@ local function clearInReach(s, bottom, dir)
         end
     end
     table.sort(list, function(a, b)
+        if a.lava ~= b.lava then return a.lava end
         if a.support ~= b.support then return not a.support end
         if a.x ~= b.x then return a.x * dir < b.x * dir end
         return a.y < b.y
@@ -5751,45 +5766,134 @@ local function fallAfterBreak(s, x, footRow)
     return 60
 end
 
--- Pukul satu tile sampai bersih (fg lalu bg)
-local function clearBreakTile(t)
+-- Cari lava terjangkau di sekitar karakter (termasuk di bawah band), persis seperti Dirt Farm
+local function clearLavaTarget(s)
+    local w = Refs.World
+    s = s or playerState()
+    if not w or not s or s.dead or not s.grounded then return nil end
+    local R, cy = punchReach() - 0.08, s.y - 0.475
+    local foot = floor(s.y + 0.01)
+    local colA, colB = floor(s.x - 0.3), floor(s.x + 0.3 - 0.0001)
+    local now = os.clock()
+    local best, bestD
+    for ty = math.max(0, floor(cy - R - 0.5)), math.min(w.h - 1, floor(cy + R + 0.5)) do
+        for tx = math.max(0, floor(s.x - R - 0.5)), math.min(w.w - 1, floor(s.x + R + 0.5)) do
+            local idx = ty * w.w + tx
+            if stateReaches(s, tx, ty, R) and not skipped(Clear.LavaSkip, idx, now) then
+                local fg = tileAt("fg", tx, ty)
+                if fg and fg ~= 0 and clearIsLava(fg) and canWorkAt(tx, ty) then
+                    local under = ty == foot and tx >= colA and tx <= colB
+                    local drop = 0
+                    if under then drop = fallAfterBreak(s, tx, foot) end
+                    if not under or (drop ~= nil and drop <= 3) then
+                        local dx, dy = tx + 0.5 - s.x, ty + 0.5 - cy
+                        local d = dx * dx + dy * dy
+                        if not bestD or d < bestD then
+                            best, bestD = { x = tx, y = ty, idx = idx, lava = true, support = under }, d
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best
+end
+
+-- Pukul satu tile sampai bersih (fg lalu bg). Jika onlyFg=true, hanya pecah fg (untuk prioritas lava).
+local function clearBreakTile(t, onlyFg)
     local x, y, idx = t.x, t.y, t.idx
     local layer, id = clearLayerAt(x, y)
-    if not layer then return end
+    if not layer or (onlyFg and layer ~= "fg") then return "done" end
     local hits, maxHits = 0, hitsNeeded(id) * 3 + 6
     while Clear.Running and alive() do
+        if not onlyFg then
+            local lava = clearLavaTarget()
+            if lava and (lava.x ~= x or lava.y ~= y) then return "lava" end
+        end
         layer, id = clearLayerAt(x, y)
-        if not layer then return end
-        local r = tryBreak(x, y, Clear.IncludeBg)
+        if not layer or (onlyFg and (layer ~= "fg" or not clearIsLava(id))) then return "done" end
+        local r = tryBreak(x, y, onlyFg and false or Clear.IncludeBg)
         if r == nil then
-            skipTile(Clear.Skip, idx, 60)
-            return
+            skipTile(onlyFg and Clear.LavaSkip or Clear.Skip, idx, onlyFg and 2 or 60)
+            return "skip"
         end
         if r == "broke" then
             Clear.Broken += 1
-            Clear.Status = "Pecah " .. itemName(id) .. " (" .. x .. "," .. y .. ")"
+            Clear.Status = (onlyFg and "Prioritas lava: " or "Pecah ") .. itemName(id) .. " (" .. x .. "," .. y .. ")"
             BreakTimes[idx] = (BreakTimes[idx] or 0) + 1
             if BreakTimes[idx] > 6 then -- server terus mengembalikan tile ini
-                skipTile(Clear.Skip, idx, 120)
-                return
+                skipTile(onlyFg and Clear.LavaSkip or Clear.Skip, idx, 120)
+                return "skip"
             end
             hits = 0
+            if onlyFg then return "done" end
             local _, nid = clearLayerAt(x, y)
             if nid then maxHits = hitsNeeded(nid) * 3 + 6 end
         else
             hits += 1
-            Clear.Status = "Pukul " .. itemName(id) .. " (" .. x .. "," .. y .. ")"
+            Clear.Status = (onlyFg and "Prioritas lava: " or "Pukul ") .. itemName(id) .. " (" .. x .. "," .. y .. ")"
             if hits > maxHits then
-                skipTile(Clear.Skip, idx, 45)
-                return
+                skipTile(onlyFg and Clear.LavaSkip or Clear.Skip, idx, onlyFg and 2 or 45)
+                return "skip"
             end
         end
-        if not waitAuto(State.BreakMs) then return end
+        if not waitAuto(State.BreakMs) then return "stop" end
         if r == "broke" then
             local s = playerState()
-            if not s or not s.grounded then return end -- jatuh, cek ulang posisi
+            if not s or not s.grounded then return "fall" end -- jatuh, cek ulang posisi
         end
     end
+    return "stop"
+end
+
+-- Pecah lava terjangkau lebih dulu sebelum melakukan hal lain
+local function clearLavaStep()
+    local t = clearLavaTarget()
+    if not t then return false end
+    Clear.Status = ("Prioritas lava: %s (%d,%d)"):format(itemName(tileAt("fg", t.x, t.y)), t.x, t.y)
+    clearBreakTile(t, true)
+    return true
+end
+
+-- Filter drop Clear World: ambil semua block, seed, dan gems; abaikan hanya item yang baru saja kita drop di dekat pintu respawn
+local function clearDropFilter(d)
+    if not d or not d.id then return false end
+    if d.id == 112 then return true end -- Gems selalu diambil!
+    local dz = Clear.DropZone
+    local w = Refs.World
+    if dz and w and dz.world == rawget(w, "name") and Clear.DroppedIds[d.id]
+        and abs(d.x - dz.x) <= 2.5 and abs(d.y - dz.y) <= 2.5 then
+        return false
+    end
+    return true
+end
+
+-- Cek apakah ada seed atau block di tas yang sudah penuh / hampir penuh (>= 190 atau sisa ruang <= 10)
+local function clearFullItems()
+    local out = {}
+    if not Refs.Inv then return out end
+    local seen = {}
+    for _, slot in ipairs(Refs.inventoryEntries()) do
+        local id, n = tonumber(slot.id), tonumber(slot.n) or 0
+        if id and id ~= 112 and n > 0 and not seen[id] then
+            seen[id] = true
+            local it = ItemDB[id]
+            if it and (it.kind == "seed" or isPlaceable(id)) and not (it.lock or it.area or it.guildLock) then
+                local room = nil
+                local okr, r = pcall(function() return Refs.Inv:room(id) end)
+                if okr and type(r) == "number" then room = r end
+                local isFull = (room ~= nil and room <= 10) or n >= 190
+                if isFull then
+                    local keep = (Clear.UseBlock and Clear.ScaffoldId == id) and 50 or 0
+                    local dropN = n - keep
+                    if dropN > 0 then
+                        out[#out + 1] = { id = id, n = dropN }
+                    end
+                end
+            end
+        end
+    end
+    return out
 end
 
 local function clearBreakList(list, s0)
@@ -5816,8 +5920,9 @@ local function clearBreakList(list, s0)
         if skipIt then
             skipTile(Clear.Skip, t.idx, 20)
         else
-            clearBreakTile(t)
+            local br = clearBreakTile(t)
             done += 1
+            if br == "lava" then break end
         end
     end
     return done
@@ -5839,6 +5944,94 @@ local function updateClearStatus()
     task.defer(function()
         pcall(function() UI.ClearStatus:SetDesc(txt) end)
     end)
+end
+
+-- Jika seed / block penuh, jalan ke dekat pintu respawn dan drop di sana
+local function clearDropFullAtSpawn()
+    local full = clearFullItems()
+    if #full == 0 then return false end
+    if type(Auto.dropItems) ~= "function" then return false end
+    local w = Refs.World
+    local sp = w and w.spawn
+    if not (w and sp and (typeof(sp) == "Vector2" or type(sp) == "table")) then return false end
+    local sx, sy = floor(sp.X), floor(sp.Y)
+    -- Cari tile aman di pintu respawn atau 1 tile di sampingnya
+    local standX, standY = sx, sy
+    if solidAt(standX, standY) then
+        for _, dx in ipairs({ -1, 1, -2, 2 }) do
+            local cx = sx + dx
+            if cx >= 0 and cx < w.w and not solidAt(cx, sy) and (solidAt(cx, sy + 1) or platformAt(cx, sy + 1)) then
+                standX, standY = cx, sy
+                break
+            end
+        end
+    end
+    Clear.Status = ("Tas penuh (%s): menuju pintu respawn (%d,%d)"):format(itemName(full[1].id), standX, standY)
+    updateClearStatus()
+    local arrived = Auto.walkTo(standX, standY, 35, function() return not Clear.Running or not alive() end)
+    if not arrived then
+        local st = playerState()
+        if not (st and abs(st.x - (standX + 0.5)) <= 2.5 and abs((st.y - 0.5) - standY) <= 2.5) then
+            return false
+        end
+    end
+    if not Clear.Running or not alive() then return false end
+    Clear.DropZone = { world = rawget(w, "name"), x = standX, y = standY }
+    local droppedAny = false
+    for _, item in ipairs(full) do
+        if not Clear.Running or not alive() then break end
+        Clear.Status = ("Drop %s x%d di dekat pintu respawn"):format(itemName(item.id), item.n)
+        updateClearStatus()
+        local got = Auto.dropItems(item.id, item.n, function() return Clear.Running and alive() end)
+        if got and got > 0 then
+            Clear.DroppedIds[item.id] = true
+            droppedAny = true
+            task.wait(0.2)
+        end
+    end
+    return droppedAny
+end
+
+-- Cek apakah masih ada drop (block, seed, gems) di world yang belum diambil
+local function clearHasPendingDrops()
+    local list, w = Drops.list, Refs.World
+    if not list or not w then return false end
+    local now = os.clock()
+    for _, d in ipairs(Drops.snapshot(list)) do
+        if (d.n or 0) > 0 and d.id and clearDropFilter(d) and not solidAt(floor(d.x), floor(d.y)) then
+            if not (Move.FetchFail[d.uid] and now < Move.FetchFail[d.uid]) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- Sapu seluruh world agar semua block, seed, dan gems benar-benar terambil sebelum selesai
+local function clearSweepAllDrops()
+    if not Clear.Collect then return end
+    table.clear(Move.FetchFail)
+    if Move.FetchTry then table.clear(Move.FetchTry) end
+    local emptyPasses = 0
+    for pass = 1, 8 do
+        if not Clear.Running or not alive() then break end
+        if clearLavaStep() then continue end
+        clearDropFullAtSpawn()
+        if not clearHasPendingDrops() then break end
+        Clear.Status = ("Ambil semua item tersisa (block/seed/gems) (%d/8)..."):format(pass)
+        updateClearStatus()
+        local got = Move.fetchDrops(function()
+            return Clear.Running and not clearLavaTarget() and #clearFullItems() == 0
+        end, 999, clearDropFilter, 40)
+        clearDropFullAtSpawn()
+        if got == 0 then
+            emptyPasses += 1
+            if emptyPasses >= 2 then break end
+        else
+            emptyPasses = 0
+        end
+        task.wait(0.2)
+    end
 end
 
 local function clearLoop()
@@ -5869,16 +6062,30 @@ local function clearLoop()
         end
         releaseInput()
 
+        -- 0) Prioritas lava terjangkau lebih dulu (seperti Dirt Farm)
+        if clearLavaStep() then
+            idle = 0
+            continue
+        end
+
+        -- 0b) Jika seed / block di tas penuh, langsung drop di dekat pintu respawn
+        if clearDropFullAtSpawn() then
+            idle = 0
+            continue
+        end
+
         local topRow = scanTopRow()
         if not topRow then
             local remaining = countRemaining()
             Clear.Remaining = remaining
             if remaining == 0 then
-                stopClear("World sudah bersih!")
+                clearSweepAllDrops()
+                stopClear("World sudah bersih & semua item diambil!")
                 return
             end
             idle += 1
             if idle >= 3 then
+                clearSweepAllDrops()
                 stopClear(("Selesai. Sisa %d tile tidak bisa dijangkau / dipecah"):format(remaining))
                 return
             end
@@ -5896,19 +6103,22 @@ local function clearLoop()
         local bottom = topRow + 1 -- 2 baris dibersihkan dulu sebelum turun
         local dir = bandDir(topRow, s)
 
-        -- 1) Pecahkan yang terjangkau
+        -- 1) Pecahkan yang terjangkau (lava didahulukan)
         local list = clearInReach(s, bottom, dir)
         if #list > 0 then
             if clearBreakList(list, s) > 0 then idle = 0 end
             continue
         end
 
-        -- 2) Ambil drop di sekitar dengan menyusurinya (sentuhan badan), lalu jalan ke bagian berikutnya
+        -- 2) Ambil semua drop (block, seed, gems) di sekitar sebelum lanjut berjalan
         if Clear.Collect then
-            local band0 = topRow - 1
-            if Move.fetchDrops(function() return Clear.Running end, 5, function(d)
-                return d.y >= band0 and d.y < bottom + 2
-            end, 8) > 0 then
+            if clearDropFullAtSpawn() then continue end
+            local band0 = topRow - 2
+            if Move.fetchDrops(function()
+                return Clear.Running and not clearLavaTarget() and #clearFullItems() == 0
+            end, 14, function(d)
+                return clearDropFilter(d) and d.y >= band0 and d.y <= bottom + 4
+            end, 12) > 0 then
                 continue
             end
         end
@@ -5971,6 +6181,9 @@ local function startClear()
     if State.Running then stopFarm("Dihentikan karena Auto Clear dimulai") end
     if Farmer.Running then stopFarmer("Dihentikan karena Auto Clear dimulai") end
     table.clear(Clear.Skip)
+    table.clear(Clear.LavaSkip)
+    Clear.DropZone = nil
+    table.clear(Clear.DroppedIds)
     table.clear(ClearFail)
     table.clear(BadEdge)
     table.clear(BreakTimes)
@@ -8172,6 +8385,7 @@ local function dropItems(id, n, live)
     if not valid() then return gotTotal, "Drop dibatalkan" end
     return gotTotal, nil
 end
+Auto.dropItems = dropItems
 
 
 -- Titik drop bersama (dipakai Pabrik dan Auto Farm):
