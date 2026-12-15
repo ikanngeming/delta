@@ -12738,7 +12738,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
 
     local function anyRunning()
         return State.Running or Clear.Running or Farmer.Running or Splice.Running or Spam.On
-            or Pabrik.Running or Build.Running or (Auto.Storage and Auto.Storage.Running)
+            or Pabrik.Running or Build.Running or Vend.Running or (Auto.Storage and Auto.Storage.Running)
     end
 
     -- Catat aktivitas yang sedang jalan (untuk dilanjutkan nanti)
@@ -12747,6 +12747,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         return {
             farm = State.Running and not State.Override, clear = Clear.Running, farmer = Farmer.Running,
             spam = Spam.On, splice = Splice.Running, pabrik = Pabrik.Running, build = Build.Running,
+            vend = Vend.Running,
             storage = Auto.Storage and Auto.Storage.Running or false,
             world = worldName(), tx = tx, ty = ty,
         }
@@ -12837,44 +12838,72 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         return alive() and Guard.Token == token and Guard.Mode == "back"
     end
 
-    -- Lanjutkan aktivitas yang tadi dihentikan
+    -- Lanjutkan aktivitas yang tadi dihentikan (tunggu karakter benar-benar spawn dulu!)
     local function resumeAll(saved, token)
         if not saved then return end
-        if saved.world ~= "" and worldName() ~= saved.world then
-            notify("Penjaga", "World sudah beda, aktivitas tidak dilanjutkan", 5)
+        -- Tunggu maksimal 15 detik sampai world & posisi karakter siap (mencegah gagal "Kamu belum masuk world")
+        local waitT0 = os.clock()
+        while stillBack(token) and os.clock() - waitT0 < 15 do
+            if Refs.World and worldName() ~= "" and Auto.here() ~= nil then break end
+            task.wait(0.35)
+        end
+        if not stillBack(token) then return end
+        if saved.world ~= "" and string.upper(worldName()) ~= string.upper(saved.world) then
+            notify("Auto Reconnect", "World sudah beda, aktivitas tidak dilanjutkan", 5)
             return
         end
-        if saved.spam and not Spam.On and stillBack(token) then
-            if UI.SpamToggle then pcall(function() UI.SpamToggle:Set(true) end) end
-            Spam.On = true
-        end
-        if saved.build then
-            if stillBack(token) then Build.start() end
-        elseif saved.pabrik then
-            if stillBack(token) then Pabrik.start() end
-        elseif saved.storage then
-            if stillBack(token) and Auto.Storage and Auto.Storage.start then Auto.Storage.start() end
-        elseif saved.farm then
-            -- Auto Farm memakai tile di sekitar karakter, jadi harus balik ke posisi awal
-            local hx, hy = Auto.here()
-            if saved.tx and (hx ~= saved.tx or hy ~= saved.ty) then
-                Guard.BackText = ("Jalan balik ke posisi farm (%d,%d)"):format(saved.tx, saved.ty)
-                local ok = Auto.walkTo(saved.tx, saved.ty, 45)
-                if not ok and stillBack(token) then ok = Auto.walkTo(saved.tx, saved.ty, 30) end
-                if not ok then
-                    if stillBack(token) then
-                        notify("Penjaga", "Gagal balik ke posisi farm. Auto Farm tidak dilanjutkan", 6)
-                    end
-                    return
-                end
+        pcall(findDropRefs)
+        pcall(Auto.findTreeRefs)
+        if not OrigIsDown then pcall(AutoInput.bindMenu) end
+        task.wait(0.5)
+
+        local function launchSaved()
+            if not stillBack(token) then return end
+            if saved.spam and not Spam.On then
+                if UI.SpamToggle then pcall(function() UI.SpamToggle:Set(true) end) end
+                Spam.On = true
             end
-            if stillBack(token) then startFarm() end
-        elseif saved.clear then
-            if stillBack(token) then Auto.startClear() end
-        elseif saved.farmer then
-            if stillBack(token) then Auto.startFarmer() end
-        elseif saved.splice then
-            if stillBack(token) and Splice.start then Splice.start() end
+            if saved.build then
+                Build.start()
+            elseif saved.pabrik then
+                Pabrik.start()
+            elseif saved.storage then
+                if Auto.Storage and Auto.Storage.start then Auto.Storage.start() end
+            elseif saved.vend then
+                if Vend.start then Vend.start() end
+            elseif saved.farm then
+                -- Auto Farm memakai tile di sekitar karakter, jadi harus balik ke posisi awal
+                local hx, hy = Auto.here()
+                if saved.tx and (hx ~= saved.tx or hy ~= saved.ty) then
+                    Guard.BackText = ("Jalan balik ke posisi farm (%d,%d)"):format(saved.tx, saved.ty)
+                    local ok = Auto.walkTo(saved.tx, saved.ty, 45)
+                    if not ok and stillBack(token) then ok = Auto.walkTo(saved.tx, saved.ty, 30) end
+                    if not ok then
+                        if stillBack(token) then
+                            notify("Auto Reconnect", "Gagal balik ke posisi farm. Auto Farm tidak dilanjutkan", 6)
+                        end
+                        return
+                    end
+                end
+                if stillBack(token) then startFarm() end
+            elseif saved.clear then
+                Auto.startClear()
+            elseif saved.farmer then
+                Auto.startFarmer()
+            elseif saved.splice then
+                if Splice.start then Splice.start() end
+            end
+        end
+
+        launchSaved()
+        -- Verifikasi: jika percobaan pertama gagal karena world baru selesai loading, coba 1x lagi setelah 2 detik
+        task.wait(2.0)
+        if stillBack(token) and not anyRunning() then
+            pcall(findRefs)
+            pcall(findDropRefs)
+            pcall(Auto.findTreeRefs)
+            if not OrigIsDown then pcall(AutoInput.bindMenu) end
+            launchSaved()
         end
     end
 
@@ -15086,7 +15115,7 @@ local Rejoin = {
     World = true,       -- masuk lagi kalau terlempar dari world
     Server = true,      -- rejoin kalau disconnect dari server
     DelaySec = 5,
-    ScriptUrl = "",
+    ScriptUrl = "https://raw.githubusercontent.com/ikanngeming/delta/main/zekio_supreme.lua",
     Keep = false,       -- selalu kembali ke world tujuan kalau berada di luar world
     Target = "",        -- world tujuan (kosong = world terakhir)
     LastWorld = "",     -- world terakhir yang dimasuki
@@ -15115,21 +15144,43 @@ do (function()
     end
 
     -- catat aktivitas & world terakhir selagi masih di dalam world
+    -- sekaligus deteksi jika keluar world lalu masuk lagi (otomatis maupun manual) -> lanjutkan aktivitas!
     task.spawn(function()
+        local wasOutside = false
         while alive() do
             local now = os.clock()
             local wn = Guard.worldName and Guard.worldName() or ""
             local inside = not isOutsideWorld()
-            if inside and wn ~= "" and not Pabrik.Traveling then
-                Rejoin.LastWorld = wn
-                Rejoin.WasInWorld = wn
-            end
-            if inside and Guard.anyRunning and Guard.anyRunning() and Guard.Mode == "idle" then
-                Rejoin.Last = Guard.snapshot()
-                Rejoin.LastAt = now
-            elseif inside and now - Rejoin.LastAt > 3 and Guard.Mode == "idle" and wn ~= "" then
-                -- masih di world tapi aktivitas dihentikan sendiri: jangan dilanjutkan
-                Rejoin.Last = nil
+            if not inside then
+                wasOutside = true
+            else
+                if wn ~= "" and not Pabrik.Traveling then
+                    Rejoin.LastWorld = wn
+                    Rejoin.WasInWorld = wn
+                end
+                -- Baru kembali masuk ke world setelah sempat keluar: jika Auto Reconnect aktif & ada aktivitas tersimpan, langsung lanjutkan!
+                if wasOutside then
+                    wasOutside = false
+                    if Rejoin.On and not Rejoin.Busy and Guard.Mode == "idle"
+                        and Rejoin.Last and not (Guard.anyRunning and Guard.anyRunning())
+                        and Rejoin.Last.world ~= "" and string.upper(Rejoin.Last.world) == string.upper(wn)
+                        and now - (Rejoin.LastAt or 0) <= 600 then
+                        local saved = Rejoin.Last
+                        Rejoin.Last = nil
+                        task.spawn(function()
+                            task.wait(1.5)
+                            if alive() and not (Guard.anyRunning and Guard.anyRunning()) then
+                                resume(saved, "Kembali ke world")
+                            end
+                        end)
+                    end
+                elseif Guard.anyRunning and Guard.anyRunning() and Guard.Mode == "idle" then
+                    Rejoin.Last = Guard.snapshot()
+                    Rejoin.LastAt = now
+                elseif not Rejoin.Busy and Guard.Mode == "idle" and now - (Rejoin.LastAt or 0) > 6 and wn ~= "" then
+                    -- masih di world tapi aktivitas dihentikan sendiri: jangan dilanjutkan
+                    Rejoin.Last = nil
+                end
             end
             task.wait(1)
         end
@@ -15322,6 +15373,7 @@ do (function()
             local data = {
                 world = saved.world, farm = saved.farm, clear = saved.clear, farmer = saved.farmer,
                 spam = saved.spam, splice = saved.splice, pabrik = saved.pabrik, build = saved.build,
+                vend = saved.vend, storage = saved.storage,
                 tx = saved.tx, ty = saved.ty, at = os.time(),
             }
             pcall(function() writefile(PENDING, HttpService:JSONEncode(data)) end)
