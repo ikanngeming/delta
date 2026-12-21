@@ -4162,7 +4162,7 @@ local Reach = nil            -- daftar tile yang bisa dijangkau (cache)
 
 local function autoOn()
     return (Clear.Running or Farmer.Running or Splice.Roaming or Pabrik.Running or Build.Running or Move.Homing
-        or Vend.Running or Move.WorkCollect) and alive()
+        or Vend.Running or (Auto.Storage and Auto.Storage.Running) or Move.WorkCollect) and alive()
 end
 
 local function setMoveStatus(text)
@@ -4178,6 +4178,8 @@ local function setMoveStatus(text)
         Pabrik.Status = text
     elseif Vend.Running then
         Vend.Status = text
+    elseif Auto.Storage and Auto.Storage.Running then
+        Auto.Storage.Status = text
     end
 end
 
@@ -5566,7 +5568,7 @@ end
 
 local function autoEnd()
     if Clear.Running or Farmer.Running or Splice.Roaming or Pabrik.Running or Build.Running or Move.Homing
-        or Vend.Running or Move.WorkCollect then
+        or Vend.Running or (Auto.Storage and Auto.Storage.Running) or Move.WorkCollect then
         return
     end
     AutoInput.active = false
@@ -7694,7 +7696,7 @@ local function walkTo(tx, ty, maxSec, cancel)
             end
             local path = astar(sx, sy, goal, tx, ty, 0.5, false)
             if not path then
-                if not Land.Stairs and Build.stepVertical and math.abs(ty - sy) >= 2
+                if Build.Running and not Land.Stairs and Build.stepVertical and math.abs(ty - sy) >= 2
                     and Build.stepVertical(ty, function() return alive() and Move.Homing and not (cancel and cancel()) end) then
                     continue
                 end
@@ -11570,6 +11572,10 @@ Auto.playerState = playerState
 Auto.canTry = canTry
 Auto.takeDrop = takeDrop
 Auto.visitDrop = Move.visitDrop
+Auto.ensureInput = function()
+    if not OrigIsDown then AutoInput.bindMenu() end
+    return OrigIsDown ~= nil, AutoInput.Error
+end
 Auto.CAP = CAP
 end)() end -- do (gerak otomatis)
 
@@ -16127,7 +16133,10 @@ do (function()
     local function scanWorldDrops()
         local counts = {}
         local w = Refs.World
-        if not w or not Drops.list then return counts end
+        if not w then return counts end
+        Drops.bindWorld()
+        if not Drops.list then pcall(findDropRefs) end
+        if not Drops.list then return counts end
         for _, d in ipairs(Drops.snapshot()) do
             if d.id and d.id ~= 112 and d.n > 0 and not d.display
                 and d.x >= 0 and d.y >= 0 and d.x < w.w and d.y < w.h
@@ -16348,9 +16357,15 @@ do (function()
             end
 
             S.Status = ("Ambil %s di (%d,%d)"):format(itemName(targetId), floor(best.x), floor(best.y))
+            Auto.autoBegin()
             takeNearby()
+            local okCall, okv, why = true, true, nil
             if live() and Refs.World == w and invCount(targetId) <= before then
-                pcall(Auto.visitDrop, best, cancel)
+                okCall, okv, why = pcall(Auto.visitDrop, best, cancel)
+                if not okCall then
+                    why = tostring(okv)
+                    okv = false
+                end
             end
             Auto.releaseInput()
             if not live() or Refs.World ~= w then continue end
@@ -16367,6 +16382,9 @@ do (function()
                 S.Carry[targetId] = true
             else
                 skip[best.uid] = os.clock() + 4
+                if not okv and why and why ~= "cancelled" then
+                    S.Status = ("Lewati %s (%d,%d): %s"):format(itemName(targetId), floor(best.x), floor(best.y), tostring(why))
+                end
             end
             task.wait(0.05)
         end
@@ -16400,16 +16418,25 @@ do (function()
             err = "Simpan minimal 1 posisi drop (Tempat Drop Seed atau Tempat Drop Block) di world ini dulu"
         elseif not S.CollectAll and #(S.CollectList or {}) == 0 then
             err = "Pilih item di Collect List dulu, atau aktifkan mode Collect Semua"
+        else
+            local inputOk, inputErr = Auto.ensureInput()
+            if not inputOk then
+                err = inputErr or "Kontrol gerak game belum terhubung"
+            end
         end
         if err then
+            S.Status = err
             notify("Storage", err, 4)
             if UI.StorageToggle then pcall(function() UI.StorageToggle:Set(false) end) end
             return
         end
+        Drops.bindWorld()
+        if not Drops.list then pcall(findDropRefs) end
         if State.Running and not State.Override then stopFarm("Dihentikan karena Storage dimulai") end
         if Clear.Running then stopClear("Dihentikan karena Storage dimulai") end
         if Farmer.Running then stopFarmer("Dihentikan karena Storage dimulai") end
         if Pabrik.Running then Pabrik.stop("Dihentikan karena Storage dimulai") end
+        if Build.Running and Build.stop then Build.stop("Dihentikan karena Storage dimulai") end
         if Splice.Running and Splice.stop then Splice.stop("Dihentikan karena Storage dimulai") end
         if Vend.Running and Vend.stop then Vend.stop("Dihentikan karena Storage dimulai") end
 
@@ -17633,6 +17660,10 @@ Session.Cleanup = function()
     Build.Running = false
     Vend.Running = false
     Vend.RunId = (Vend.RunId or 0) + 1
+    if Auto.Storage then
+        Auto.Storage.Running = false
+        Auto.Storage.RunId = (Auto.Storage.RunId or 0) + 1
+    end
     State.Override = nil
     pcall(Auto.stopWalk)
     AutoInput.active = false
